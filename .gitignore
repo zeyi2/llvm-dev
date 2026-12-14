@@ -1,0 +1,10 @@
+# Runtime & ephemeral directories
+/builds/
+/worktrees/
+/cache/
+/logs/
+/.amp/
+
+# Python bytecode
+**/__pycache__/
+*.py[cod]

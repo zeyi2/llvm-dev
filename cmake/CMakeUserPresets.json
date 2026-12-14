@@ -1,0 +1,65 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "fast-dev",
+      "displayName": "Fast Release+Asserts (clang-tidy, llc, llvm-mca; X86+RISCV)",
+      "description": "Optimized Release+Asserts build with sccache and mold/lld",
+      "generator": "Ninja",
+      "binaryDir": "/home/mitchell/Projects/llvm-dev/builds/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LLVM_ENABLE_ASSERTIONS": "ON",
+        "LLVM_ENABLE_PROJECTS": "clang;clang-tools-extra",
+        "LLVM_TARGETS_TO_BUILD": "X86;RISCV",
+        "CLANG_ENABLE_CIR": "OFF",
+        "CLANG_ENABLE_CLANGD": "OFF",
+        "LLVM_APPEND_VC_REV": "OFF",
+        "LLVM_PARALLEL_COMPILE_JOBS": "20",
+        "LLVM_PARALLEL_LINK_JOBS": "4",
+        "LLVM_INCLUDE_EXAMPLES": "OFF",
+        "LLVM_INCLUDE_BENCHMARKS": "OFF",
+        "LLVM_INCLUDE_DOCS": "OFF",
+        "LLVM_ENABLE_BINDINGS": "OFF"
+      }
+    },
+    {
+      "name": "fast-dylib",
+      "inherits": "fast-dev",
+      "displayName": "Fast Release+Asserts with libLLVM.so & libclang-cpp.so",
+      "description": "Links tools dynamically against libLLVM.so and libclang-cpp.so to save disk space across many binaries",
+      "cacheVariables": {
+        "LLVM_LINK_LLVM_DYLIB": "ON",
+        "CLANG_LINK_CLANG_DYLIB": "ON"
+      }
+    },
+    {
+      "name": "fast-line-tables",
+      "inherits": "fast-dev",
+      "displayName": "Fast Release+Asserts with -gline-tables-only",
+      "description": "Adds minimal line-table debug info for symbolicated backtraces/perf with minimal link overhead",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-gline-tables-only",
+        "CMAKE_CXX_FLAGS": "-gline-tables-only"
+      }
+    },
+    {
+      "name": "fast-debug",
+      "inherits": "fast-dev",
+      "displayName": "Debug with Split-DWARF and Optimized TableGen",
+      "description": "Full debug info using -gsplit-dwarf (.dwo) and optimized native TableGen",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LLVM_OPTIMIZED_TABLEGEN": "ON",
+        "LLVM_USE_SPLIT_DWARF": "ON",
+        "LLVM_LINK_LLVM_DYLIB": "ON",
+        "CLANG_LINK_CLANG_DYLIB": "ON"
+      }
+    }
+  ]
+}

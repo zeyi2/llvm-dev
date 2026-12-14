@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# /home/mitchell/Projects/llvm-dev/bin/wt
+# Multi-branch Git worktree + per-worktree build dir + shared sccache manager for LLVM.
+# Safely operates WITHOUT touching the checked-out branch in /home/mitchell/Projects/llvm-project.
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")"
+LLVM_DEV_ROOT="${LLVM_DEV_ROOT:-$(readlink -f "${SCRIPT_DIR}/..")}"
+MAIN_REPO="${LLVM_MAIN_REPO:-/home/mitchell/Projects/llvm-project}"
+WARM_BASE_REF="${LLVM_WARM_BASE_REF:-refs/llvm-dev/warm-base}"
+WT_ROOT="${LLVM_DEV_ROOT}/worktrees"
+BUILD_ROOT="${LLVM_DEV_ROOT}/builds"
+LLVM_BUILD_BIN="${LLVM_DEV_ROOT}/bin/llvm-build"
+
+export PATH="${LLVM_DEV_ROOT}/bin:${PATH}"
+
+usage() {
+  cat <<EOF
+Usage: wt <command> [args...]
+
+Commands:
+  new <name> [commit-ish] [--detach] [--no-configure] [--allow-cold-base] [cmake_args...]
+      Create worktree at ${WT_ROOT}/<name> and build dir at ${BUILD_ROOT}/<name>,
+      register both in SCCACHE_BASEDIRS, and run CMake configure.
+      - If <name> is an existing git branch and [commit-ish] is omitted, checks out <name>.
+      - Otherwise defaults to ${WARM_BASE_REF} (the last sccache-warmed commit; fallback: HEAD).
+      - Refuses unwarmed base refs (e.g. upstream/main) unless --allow-cold-base is passed.
+
+  warm-base
+      Show the currently recorded sccache-warmed base commit (${WARM_BASE_REF}).
+
+  configure <name> [cmake_args...]
+      (Re-)configure the build directory for worktree <name>.
+
+  build <name> [targets...]
+      Build targets in worktree <name> (default: clang-tidy llc llvm-mca).
+
+  test <name> <tool> [lit_args...]
+      Build minimal test dependencies and run lit tests for <tool> in worktree <name>.
+      <tool> can be: llc, llc-x86, llc-riscv, llvm-mca, clang-tidy, all.
+
+  rebase-onto <name> <new-base> [old-base]
+      Rebase worktree <name> onto a common base commit to maximize sccache hits across PR branches.
+
+  list
+      List all git worktrees, their HEAD commits, and their build directories.
+
+  remove <name> [--force]
+      Remove worktree ${WT_ROOT}/<name>, delete ${BUILD_ROOT}/<name>, and prune git worktree metadata.
+
+  prune
+      Run 'git worktree prune' and clean up orphaned build directories.
+
+  sync [options...]
+      Fetch upstream/main, warm sccache, sync all managed worktrees per wt-sync.conf
+      (preserving staged/unstaged/untracked files), and invoke agy only on conflicts.
+      Run 'wt sync --help' for options.
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  new)
+    if [[ $# -lt 1 ]]; then
+      echo "Error: 'wt new' requires a worktree <name>." >&2
+      usage
+      exit 1
+    fi
+    NAME="$1"
+    shift
+
+    REF=""
+    DETACH=0
+    DO_CONFIGURE=1
+    ALLOW_COLD_BASE=0
+    CMAKE_EXTRA=()
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --detach|-d)
+          DETACH=1
+          shift
+          ;;
+        --no-configure)
+          DO_CONFIGURE=0
+          shift
+          ;;
+        --allow-cold-base)
+          ALLOW_COLD_BASE=1
+          shift
+          ;;
+        -D*|--dylib|--debug|--line-tables)
+          CMAKE_EXTRA+=("$1")
+          shift
+          ;;
+        *)
+          if [[ -z "${REF}" ]]; then
+            REF="$1"
+          else
+            CMAKE_EXTRA+=("$1")
+          fi
+          shift
+          ;;
+      esac
+    done
+
+    WT_DIR="${WT_ROOT}/${NAME}"
+    B_DIR="${BUILD_ROOT}/${NAME}"
+    mkdir -p "${WT_ROOT}" "${BUILD_ROOT}"
+
+    WARM_SHA="$(git -C "${MAIN_REPO}" rev-parse --verify --quiet "${WARM_BASE_REF}^{commit}" || true)"
+
+    resolve_target_ref() {
+      local req_ref="$1"
+      if [[ -z "${req_ref}" ]]; then
+        if [[ -n "${WARM_SHA}" ]]; then
+          echo "${WARM_SHA}"
+        else
+          git -C "${MAIN_REPO}" rev-parse --verify "HEAD^{commit}"
+        fi
+        return 0
+      fi
+
+      local req_sha
+      if ! req_sha="$(git -C "${MAIN_REPO}" rev-parse --verify --quiet "${req_ref}^{commit}")"; then
+        echo "Error: cannot resolve git ref '${req_ref}' in ${MAIN_REPO}." >&2
+        exit 1
+      fi
+
+      if [[ -n "${WARM_SHA}" && "${req_sha}" != "${WARM_SHA}" && "${ALLOW_COLD_BASE}" -eq 0 ]]; then
+        local req_short warm_short
+        req_short="$(git -C "${MAIN_REPO}" rev-parse --short "${req_sha}")"
+        warm_short="$(git -C "${MAIN_REPO}" rev-parse --short "${WARM_SHA}")"
+        cat >&2 <<EOF
+Error: Refusing to create worktree '${NAME}' from '${req_ref}' (${req_short}).
+The sccache hot cache is warmed for ${WARM_BASE_REF} (${warm_short}), NOT '${req_ref}'.
+Creating a worktree from an unwarmed commit (such as upstream/main) invalidates sccache hits and triggers thousands of recompiles.
+
+Fix: Omit the base ref so 'wt new' uses the warmed commit automatically:
+  ${LLVM_DEV_ROOT}/bin/wt new ${NAME}
+
+(Only if you intentionally need a cold build on a different base commit, pass --allow-cold-base.)
+EOF
+        exit 1
+      fi
+
+      if [[ -n "${WARM_SHA}" && "${req_sha}" != "${WARM_SHA}" && "${ALLOW_COLD_BASE}" -eq 1 ]]; then
+        local req_short warm_short
+        req_short="$(git -C "${MAIN_REPO}" rev-parse --short "${req_sha}")"
+        warm_short="$(git -C "${MAIN_REPO}" rev-parse --short "${WARM_SHA}")"
+        echo "WARNING: --allow-cold-base set; creating '${NAME}' at ${req_short} instead of warm-base ${warm_short}." >&2
+      fi
+
+      echo "${req_sha}"
+    }
+
+    if [[ -e "${WT_DIR}" ]]; then
+      echo "Worktree directory ${WT_DIR} already exists."
+    else
+      if [[ "${DETACH}" -eq 1 ]]; then
+        TARGET_SHA="$(resolve_target_ref "${REF}")"
+        TARGET_SHORT="$(git -C "${MAIN_REPO}" rev-parse --short "${TARGET_SHA}")"
+        echo "==> Creating detached worktree ${WT_DIR} at ${TARGET_SHORT} (${REF:-warm-base})"
+        git -C "${MAIN_REPO}" worktree add --detach "${WT_DIR}" "${TARGET_SHA}"
+      elif git -C "${MAIN_REPO}" show-ref --verify --quiet "refs/heads/${NAME}" && [[ -z "${REF}" ]]; then
+        echo "==> Creating worktree ${WT_DIR} for existing branch '${NAME}'"
+        git -C "${MAIN_REPO}" worktree add "${WT_DIR}" "${NAME}"
+      else
+        if git -C "${MAIN_REPO}" show-ref --verify --quiet "refs/heads/${NAME}"; then
+          echo "Error: local branch '${NAME}' already exists. Omit '${REF}' to check it out, or pick a new branch name." >&2
+          exit 1
+        fi
+        TARGET_SHA="$(resolve_target_ref "${REF}")"
+        TARGET_SHORT="$(git -C "${MAIN_REPO}" rev-parse --short "${TARGET_SHA}")"
+        echo "==> Creating worktree ${WT_DIR} on new branch '${NAME}' from ${TARGET_SHORT} (${REF:-warm-base})"
+        git -C "${MAIN_REPO}" worktree add -b "${NAME}" "${WT_DIR}" "${TARGET_SHA}"
+      fi
+    fi
+
+    if [[ "${DO_CONFIGURE}" -eq 1 ]]; then
+      "${LLVM_BUILD_BIN}" -s "${WT_DIR}" -b "${B_DIR}" configure "${CMAKE_EXTRA[@]}"
+    fi
+    ;;
+
+  configure)
+    NAME="${1:?Usage: wt configure <name> [cmake_args...]}"
+    shift
+    "${LLVM_BUILD_BIN}" -s "${WT_ROOT}/${NAME}" -b "${BUILD_ROOT}/${NAME}" configure "$@"
+    ;;
+
+  build)
+    NAME="${1:?Usage: wt build <name> [targets...]}"
+    shift
+    if [[ $# -eq 0 ]]; then
+      "${LLVM_BUILD_BIN}" -s "${WT_ROOT}/${NAME}" -b "${BUILD_ROOT}/${NAME}" tools
+    else
+      "${LLVM_BUILD_BIN}" -s "${WT_ROOT}/${NAME}" -b "${BUILD_ROOT}/${NAME}" ninja "$@"
+    fi
+    ;;
+
+  test)
+    NAME="${1:?Usage: wt test <name> <tool> [lit_args...]}"
+    TOOL="${2:-all}"
+    shift 2 || true
+    "${LLVM_BUILD_BIN}" -s "${WT_ROOT}/${NAME}" -b "${BUILD_ROOT}/${NAME}" test "${TOOL}" "$@"
+    ;;
+
+  rebase-onto)
+    NAME="${1:?Usage: wt rebase-onto <name> <new-base> [old-base]}"
+    NEW_BASE="${2:?Usage: wt rebase-onto <name> <new-base> [old-base]}"
+    OLD_BASE="${3:-}"
+    WT_DIR="${WT_ROOT}/${NAME}"
+    if [[ -n "${OLD_BASE}" ]]; then
+      git -C "${WT_DIR}" rebase --onto "${NEW_BASE}" "${OLD_BASE}"
+    else
+      git -C "${WT_DIR}" rebase "${NEW_BASE}"
+    fi
+    ;;
+
+  warm-base)
+    if git -C "${MAIN_REPO}" rev-parse --verify --quiet "${WARM_BASE_REF}^{commit}" >/dev/null; then
+      git -C "${MAIN_REPO}" log -1 --format="%H (%h) %cs %s" "${WARM_BASE_REF}"
+    else
+      echo "No ${WARM_BASE_REF} recorded yet (falls back to main HEAD)." >&2
+      exit 1
+    fi
+    ;;
+
+  list|ls)
+    echo "=== sccache Warm Base (${WARM_BASE_REF}) ==="
+    if git -C "${MAIN_REPO}" rev-parse --verify --quiet "${WARM_BASE_REF}^{commit}" >/dev/null; then
+      git -C "${MAIN_REPO}" log -1 --format="%h %cs %s" "${WARM_BASE_REF}"
+    else
+      echo "(not recorded yet; defaults to main HEAD)"
+    fi
+    echo ""
+    echo "=== Git Worktrees ==="
+    git -C "${MAIN_REPO}" worktree list
+    echo ""
+    echo "=== Managed Worktrees & Build Dirs in ${LLVM_DEV_ROOT} ==="
+    printf "%-20s %-14s %-15s %-s\n" "NAME" "COMMIT" "BUILD_CONFIGURED" "PATHS"
+    shopt -s nullglob
+    for wt in "${WT_ROOT}/"*; do
+      [[ -d "${wt}" ]] || continue
+      name="$(basename "${wt}")"
+      bdir="${BUILD_ROOT}/${name}"
+      sha="$(git -C "${wt}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+      if [[ -f "${bdir}/build.ninja" ]]; then
+        cfg="yes (Ninja)"
+      else
+        cfg="no"
+      fi
+      printf "%-20s %-14s %-15s %s -> %s\n" "${name}" "${sha}" "${cfg}" "${wt}" "${bdir}"
+    done
+    shopt -u nullglob
+    ;;
+
+  remove|rm)
+    NAME="${1:?Usage: wt remove <name> [--force]}"
+    FORCE_FLAG="${2:-}"
+    WT_DIR="${WT_ROOT}/${NAME}"
+    B_DIR="${BUILD_ROOT}/${NAME}"
+    if [[ -d "${WT_DIR}" ]]; then
+      echo "==> Removing git worktree ${WT_DIR}"
+      if [[ "${FORCE_FLAG}" == "--force" || "${FORCE_FLAG}" == "-f" ]]; then
+        git -C "${MAIN_REPO}" worktree remove --force "${WT_DIR}"
+      else
+        git -C "${MAIN_REPO}" worktree remove "${WT_DIR}"
+      fi
+    fi
+    if [[ -d "${B_DIR}" ]]; then
+      echo "==> Removing build directory ${B_DIR}"
+      rm -rf "${B_DIR}"
+    fi
+    git -C "${MAIN_REPO}" worktree prune
+    ;;
+
+  prune)
+    echo "==> Pruning stale git worktrees"
+    git -C "${MAIN_REPO}" worktree prune -v
+    ;;
+
+  sync)
+    exec "${LLVM_DEV_ROOT}/bin/wt-sync" "$@"
+    ;;
+
+  *)
+    usage
+    exit 1
+    ;;
+esac

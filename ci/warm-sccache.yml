@@ -1,0 +1,80 @@
+# /home/mitchell/Projects/llvm-dev/ci/warm-sccache.yml
+# Optional GitHub Actions workflow for fork zeyi2/llvm-project to warm a shared
+# Cloudflare R2 (or S3-compatible) sccache bucket OR upload a ccache tarball.
+# NOTE: Read /home/mitchell/Projects/llvm-dev/README.md ("CI Hot-Cache Verdict") before enabling!
+# For cross-machine hits between Ubuntu GHA runners and Arch Linux, both machines MUST
+# use the exact same compiler binary (e.g. via the same container image or Nix/prebuilt clang).
+
+name: Warm LLVM Subset Cache (clang-tidy, llc, llvm-mca)
+
+on:
+  schedule:
+    # Run once daily at 20:00 UTC (04:00 CST)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  warm-cache:
+    runs-on: ubuntu-latest
+    # Using an Arch Linux container ensures the exact same GCC/Clang binaries as a local Arch box
+    container:
+      image: archlinux:latest
+    timeout-minutes: 240
+
+    env:
+      SCCACHE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+      SCCACHE_REGION: auto
+      SCCACHE_ENDPOINT: https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      SCCACHE_S3_KEY_PREFIX: llvm-x86-riscv-v1/
+      SCCACHE_S3_USE_SSL: "true"
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      SCCACHE_BASEDIRS: /__w/llvm-project/llvm-project:/tmp/llvm-build
+
+    steps:
+      - name: Install Arch toolchain (matching local packages)
+        run: |
+          pacman -Syu --noconfirm --needed git cmake ninja clang lld mold sccache python
+
+      - name: Free runner disk space
+        run: |
+          pacman -Scc --noconfirm
+
+      - name: Checkout fork and sync latest upstream/main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Configure minimal X86+RISCV Release+Asserts build
+        run: |
+          cmake -G Ninja -S llvm -B /tmp/llvm-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
+            -DLLVM_USE_LINKER=mold \
+            -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra" \
+            -DLLVM_TARGETS_TO_BUILD="X86;RISCV" \
+            -DCLANG_ENABLE_CIR=OFF \
+            -DCLANG_ENABLE_CLANGD=OFF \
+            -DLLVM_APPEND_VC_REV=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF
+
+      - name: Build clang-tidy, llc, llvm-mca, and lit test tools
+        run: |
+          ninja -C /tmp/llvm-build \
+            clang-tidy clang clang-resource-headers CTTestTidyModule \
+            llc llvm-mca FileCheck count not split-file llvm-config
+
+      - name: Report sccache statistics
+        run: |
+          sccache --show-stats

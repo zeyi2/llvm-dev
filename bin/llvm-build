@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# /home/mitchell/Projects/llvm-dev/bin/llvm-build
+# Fast LLVM configure, build, lit-test, and sccache helper for clang-tidy, llc, and llvm-mca.
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")"
+LLVM_DEV_ROOT="${LLVM_DEV_ROOT:-$(readlink -f "${SCRIPT_DIR}/..")}"
+DEFAULT_REPO="/home/mitchell/Projects/llvm-project"
+DEFAULT_BUILD_DIR="${LLVM_DEV_ROOT}/builds/main"
+CMAKE_CACHE_FILE="${LLVM_DEV_ROOT}/cmake/fast-dev.cmake"
+
+export PATH="${LLVM_DEV_ROOT}/bin:${PATH}"
+export SCCACHE_DIR="${SCCACHE_DIR:-${LLVM_DEV_ROOT}/cache/sccache}"
+export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-50G}"
+export CCACHE_DIR="${CCACHE_DIR:-${LLVM_DEV_ROOT}/cache/ccache}"
+export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-50G}"
+
+# Target groups
+TARGETS_TOOLS=(clang-tidy llc llvm-mca)
+TARGETS_LIT_COMMON=(FileCheck count not split-file llvm-config)
+TARGETS_LLC_TEST=(llc "${TARGETS_LIT_COMMON[@]}" opt llvm-mc llvm-objdump llvm-readobj llvm-readelf llvm-dwarfdump llvm-as llvm-profdata yaml2obj)
+TARGETS_MCA_TEST=(llvm-mca "${TARGETS_LIT_COMMON[@]}")
+TARGETS_TIDY_TEST=(clang-tidy clang clang-resource-headers CTTestTidyModule "${TARGETS_LIT_COMMON[@]}")
+
+compute_basedirs() {
+  local extra_dirs=("$@")
+  local dirs=("${DEFAULT_REPO}")
+  local d
+  shopt -s nullglob
+  for d in "${LLVM_DEV_ROOT}/worktrees/"* "${LLVM_DEV_ROOT}/builds/"*; do
+    [[ -d "$d" ]] && dirs+=("$(readlink -f "$d")")
+  done
+  shopt -u nullglob
+  for d in "${extra_dirs[@]}"; do
+    [[ -n "$d" && -d "$d" ]] && dirs+=("$(readlink -f "$d")")
+  done
+  local IFS=":"
+  echo "${dirs[*]}"
+}
+
+ensure_sccache_server() {
+  local basedirs
+  basedirs="$(compute_basedirs "$@")"
+  export SCCACHE_BASEDIRS="${basedirs}"
+  if ! command -v sccache >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "${SCCACHE_DIR}"
+  local state_file="${SCCACHE_DIR}/.basedirs.current"
+  local prev_basedirs=""
+  [[ -f "${state_file}" ]] && prev_basedirs="$(cat "${state_file}")"
+  if [[ "${basedirs}" != "${prev_basedirs}" ]]; then
+    sccache --stop-server >/dev/null 2>&1 || true
+    echo "${basedirs}" > "${state_file}"
+  fi
+  sccache --start-server >/dev/null 2>&1 || true
+}
+
+usage() {
+  cat <<EOF
+Usage: llvm-build [options] <command> [args...]
+
+Options:
+  -s, --src <repo_root>    Path to llvm-project root (default: ${DEFAULT_REPO})
+  -b, --build <build_dir>  Path to build directory (default: ${DEFAULT_BUILD_DIR})
+  --dylib                  Enable LLVM_LINK_LLVM_DYLIB=ON and CLANG_LINK_CLANG_DYLIB=ON
+  --debug                  Configure Debug build with LLVM_USE_SPLIT_DWARF=ON & LLVM_OPTIMIZED_TABLEGEN=ON
+  --line-tables            Add -gline-tables-only for symbolicated backtraces in Release+Asserts
+
+Commands:
+  configure [cmake_args]   Run CMake configure using ${CMAKE_CACHE_FILE}
+  tools                    Build only the 3 tools: ${TARGETS_TOOLS[*]}
+  test-deps [tool]         Build minimal targets needed for lit tests (all|llc|llvm-mca|clang-tidy)
+  test <tool> [lit_args]   Run lit tests for <tool> (llc|llc-x86|llc-riscv|llvm-mca|clang-tidy|all)
+  ninja <args...>          Run ninja inside <build_dir> with sccache environment set
+  count [targets...]       Run 'ninja -n' and print step count for targets (default: tools & test-deps)
+  stats                    Show sccache / ccache statistics
+EOF
+}
+
+REPO_ROOT="${LLVM_SRC_DIR:-${DEFAULT_REPO}}"
+BUILD_DIR="${LLVM_BUILD_DIR:-${DEFAULT_BUILD_DIR}}"
+EXTRA_CMAKE_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -s|--src)
+      REPO_ROOT="$(readlink -f "$2")"
+      shift 2
+      ;;
+    -b|--build)
+      BUILD_DIR="$(readlink -f "$2")"
+      shift 2
+      ;;
+    --dylib)
+      EXTRA_CMAKE_ARGS+=(-DLLVM_LINK_LLVM_DYLIB=ON -DCLANG_LINK_CLANG_DYLIB=ON)
+      shift
+      ;;
+    --debug)
+      EXTRA_CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE=Debug -DLLVM_OPTIMIZED_TABLEGEN=ON -DLLVM_USE_SPLIT_DWARF=ON)
+      shift
+      ;;
+    --line-tables)
+      EXTRA_CMAKE_ARGS+=(-DCMAKE_C_FLAGS=-gline-tables-only -DCMAKE_CXX_FLAGS=-gline-tables-only)
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+CMD="${1:-help}"
+shift || true
+
+case "${CMD}" in
+  configure)
+    mkdir -p "${BUILD_DIR}"
+    ensure_sccache_server "${REPO_ROOT}" "${BUILD_DIR}"
+    COMPILER_ARGS=()
+    if command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
+      COMPILER_ARGS+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+    fi
+    NINJA_BIN="$(command -v ninja)"
+    echo "==> Configuring LLVM in ${BUILD_DIR}"
+    echo "    Source: ${REPO_ROOT}/llvm"
+    echo "    SCCACHE_BASEDIRS: ${SCCACHE_BASEDIRS}"
+    cmake -G Ninja \
+      -S "${REPO_ROOT}/llvm" \
+      -B "${BUILD_DIR}" \
+      -DCMAKE_MAKE_PROGRAM="${NINJA_BIN}" \
+      -C "${CMAKE_CACHE_FILE}" \
+      "${COMPILER_ARGS[@]}" \
+      "${EXTRA_CMAKE_ARGS[@]}" \
+      "$@"
+    ;;
+
+  tools)
+    ensure_sccache_server "${REPO_ROOT}" "${BUILD_DIR}"
+    ninja -C "${BUILD_DIR}" "${TARGETS_TOOLS[@]}" "$@"
+    if [[ "${REPO_ROOT}" == "$(readlink -f "${DEFAULT_REPO}")" && "${BUILD_DIR}" == "$(readlink -f "${DEFAULT_BUILD_DIR}")" && $# -eq 0 ]]; then
+      if git -C "${REPO_ROOT}" diff --quiet && git -C "${REPO_ROOT}" diff --cached --quiet; then
+        WARM_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+        git -C "${REPO_ROOT}" update-ref "refs/llvm-dev/warm-base" "${WARM_SHA}"
+        echo "==> Updated refs/llvm-dev/warm-base -> $(git -C "${REPO_ROOT}" rev-parse --short "${WARM_SHA}")"
+      fi
+    fi
+    ;;
+
+  test-deps)
+    ensure_sccache_server "${REPO_ROOT}" "${BUILD_DIR}"
+    WHICH="${1:-all}"
+    shift || true
+    case "${WHICH}" in
+      llc)
+        ninja -C "${BUILD_DIR}" "${TARGETS_LLC_TEST[@]}" "$@"
+        ;;
+      llvm-mca|mca)
+        ninja -C "${BUILD_DIR}" "${TARGETS_MCA_TEST[@]}" "$@"
+        ;;
+      clang-tidy|tidy)
+        ninja -C "${BUILD_DIR}" "${TARGETS_TIDY_TEST[@]}" "$@"
+        ;;
+      all)
+        # Deduplicate target list
+        mapfile -t ALL_DEPS < <(printf "%s\n" "${TARGETS_LLC_TEST[@]}" "${TARGETS_MCA_TEST[@]}" "${TARGETS_TIDY_TEST[@]}" | sort -u)
+        ninja -C "${BUILD_DIR}" "${ALL_DEPS[@]}" "$@"
+        ;;
+      *)
+        echo "Unknown tool '${WHICH}'. Choose: all, llc, llvm-mca, clang-tidy" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  test)
+    ensure_sccache_server "${REPO_ROOT}" "${BUILD_DIR}"
+    WHICH="${1:-all}"
+    shift || true
+    LIT_BIN="${BUILD_DIR}/bin/llvm-lit"
+    case "${WHICH}" in
+      llc)
+        ninja -C "${BUILD_DIR}" "${TARGETS_LLC_TEST[@]}"
+        python3 "${LIT_BIN}" -sv "${REPO_ROOT}/llvm/test/CodeGen/X86" "${REPO_ROOT}/llvm/test/CodeGen/RISCV" "$@"
+        ;;
+      llc-x86)
+        ninja -C "${BUILD_DIR}" "${TARGETS_LLC_TEST[@]}"
+        python3 "${LIT_BIN}" -sv "${REPO_ROOT}/llvm/test/CodeGen/X86" "$@"
+        ;;
+      llc-riscv)
+        ninja -C "${BUILD_DIR}" "${TARGETS_LLC_TEST[@]}"
+        python3 "${LIT_BIN}" -sv "${REPO_ROOT}/llvm/test/CodeGen/RISCV" "$@"
+        ;;
+      llvm-mca|mca)
+        ninja -C "${BUILD_DIR}" "${TARGETS_MCA_TEST[@]}"
+        python3 "${LIT_BIN}" -sv "${REPO_ROOT}/llvm/test/tools/llvm-mca" "$@"
+        ;;
+      clang-tidy|tidy)
+        ninja -C "${BUILD_DIR}" "${TARGETS_TIDY_TEST[@]}"
+        python3 "${LIT_BIN}" -sv "${BUILD_DIR}/tools/clang/tools/extra/test/clang-tidy" "$@"
+        ;;
+      all)
+        "$0" -s "${REPO_ROOT}" -b "${BUILD_DIR}" test-deps all
+        python3 "${LIT_BIN}" -sv \
+          "${REPO_ROOT}/llvm/test/CodeGen/X86" \
+          "${REPO_ROOT}/llvm/test/CodeGen/RISCV" \
+          "${REPO_ROOT}/llvm/test/tools/llvm-mca" \
+          "${BUILD_DIR}/tools/clang/tools/extra/test/clang-tidy" "$@"
+        ;;
+      *)
+        echo "Unknown test target '${WHICH}'. Choose: llc, llc-x86, llc-riscv, llvm-mca, clang-tidy, all" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  ninja)
+    ensure_sccache_server "${REPO_ROOT}" "${BUILD_DIR}"
+    ninja -C "${BUILD_DIR}" "$@"
+    ;;
+
+  count)
+    if [[ $# -gt 0 ]]; then
+      echo -n "Steps for ($*): "
+      ninja -C "${BUILD_DIR}" -n "$@" | wc -l
+    else
+      echo -n "Steps for 3 tools (${TARGETS_TOOLS[*]}): "
+      ninja -C "${BUILD_DIR}" -n "${TARGETS_TOOLS[@]}" | wc -l
+      echo -n "Steps for llvm-mca + lit deps: "
+      ninja -C "${BUILD_DIR}" -n "${TARGETS_MCA_TEST[@]}" | wc -l
+      echo -n "Steps for llc + lit deps: "
+      ninja -C "${BUILD_DIR}" -n "${TARGETS_LLC_TEST[@]}" | wc -l
+      echo -n "Steps for clang-tidy + lit deps: "
+      ninja -C "${BUILD_DIR}" -n "${TARGETS_TIDY_TEST[@]}" | wc -l
+      mapfile -t ALL_DEPS < <(printf "%s\n" "${TARGETS_LLC_TEST[@]}" "${TARGETS_MCA_TEST[@]}" "${TARGETS_TIDY_TEST[@]}" | sort -u)
+      echo -n "Steps for ALL 3 tools + ALL lit test deps: "
+      ninja -C "${BUILD_DIR}" -n "${ALL_DEPS[@]}" | wc -l
+      echo -n "Steps for full default 'all' target: "
+      ninja -C "${BUILD_DIR}" -n | wc -l
+    fi
+    ;;
+
+  stats)
+    if command -v sccache >/dev/null 2>&1; then
+      sccache --show-stats
+    fi
+    if command -v ccache >/dev/null 2>&1; then
+      ccache -s
+    fi
+    ;;
+
+  *)
+    usage
+    exit 1
+    ;;
+esac

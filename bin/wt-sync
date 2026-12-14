@@ -1,0 +1,812 @@
+#!/usr/bin/env bash
+# /home/mitchell/Projects/llvm-dev/bin/wt-sync
+# Daily upstream sync for main (+ hot sccache warm) and all managed git worktrees.
+# - Preserves staged, unstaged, and untracked files identically across updates.
+# - Never invokes `agy` when there are no conflicts.
+# - On merge/rebase conflicts, invokes `agy` with the configured model to resolve,
+#   verifies the result, and rolls back losslessly on any failure or timeout.
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")"
+LLVM_DEV_ROOT="${LLVM_DEV_ROOT:-$(readlink -f "${SCRIPT_DIR}/..")}"
+MAIN_REPO="${LLVM_MAIN_REPO:-/home/mitchell/Projects/llvm-project}"
+WT_ROOT="${LLVM_DEV_ROOT}/worktrees"
+BUILD_ROOT="${LLVM_DEV_ROOT}/builds"
+LLVM_BUILD_BIN="${LLVM_DEV_ROOT}/bin/llvm-build"
+WT_BIN="${LLVM_DEV_ROOT}/bin/wt"
+CONF_FILE="${LLVM_DEV_ROOT}/wt-sync.conf"
+LOG_ROOT="${LLVM_DEV_ROOT}/logs"
+LOCK_FILE="${LLVM_DEV_ROOT}/cache/wt-sync.lock"
+
+export PATH="${LLVM_DEV_ROOT}/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
+
+# Defaults (may be overridden by wt-sync.conf)
+DEFAULT_MODE="merge"
+UPSTREAM_REMOTE="upstream"
+MAIN_BRANCH="main"
+MAIN_BUILD_CMD="tools"
+BUILD_WORKTREES_AFTER_SYNC="1"
+AGY_MODEL="gemini-4-neon-high"
+AGY_TIMEOUT="20m"
+BACKUP_RETENTION_DAYS="14"
+
+declare -A WT_MODE=()
+declare -A WT_TARGETS=()
+
+# CLI flags
+DRY_RUN=0
+NO_MAIN_FETCH=0
+NO_MAIN_BUILD=0
+NO_WT_BUILD=0
+NO_AGY=0
+ONLY_LIST=""
+
+usage() {
+  cat <<EOF
+Usage: wt sync [options]
+
+Options:
+  --dry-run           Show planned actions without modifying git or running agy
+  --no-main-fetch     Skip fetching upstream and fast-forwarding main
+  --no-main-build     Skip building main to warm sccache
+  --no-wt-build       Skip incremental post-sync builds for worktrees
+  --no-agy            Do not invoke agy on conflicts (abort and restore instead)
+  --only <a,b,...>    Only sync the specified comma-separated worktree names
+  --conf <path>       Use an alternate wt-sync.conf path
+  -h, --help          Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --no-main-fetch)
+      NO_MAIN_FETCH=1
+      shift
+      ;;
+    --no-main-build)
+      NO_MAIN_BUILD=1
+      shift
+      ;;
+    --no-wt-build)
+      NO_WT_BUILD=1
+      shift
+      ;;
+    --no-agy)
+      NO_AGY=1
+      shift
+      ;;
+    --only)
+      ONLY_LIST="${2:?Missing value for --only}"
+      shift 2
+      ;;
+    --conf)
+      CONF_FILE="${2:?Missing value for --conf}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -f "${CONF_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${CONF_FILE}"
+fi
+
+mkdir -p "${LOG_ROOT}" "$(dirname "${LOCK_FILE}")"
+
+# Prevent overlapping runs
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "Error: another wt-sync run is already in progress (${LOCK_FILE})." >&2
+  exit 1
+fi
+
+RUN_START_EPOCH="$(date +%s)"
+RUN_DATE="$(date +%Y-%m-%d)"
+RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
+RUN_LOG_DIR="${LOG_ROOT}/run-${RUN_STAMP}"
+REPORT_FILE="${LOG_ROOT}/daily-sync-${RUN_STAMP}.md"
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  mkdir -p "${RUN_LOG_DIR}"
+fi
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+in_only_list() {
+  local target="$1"
+  [[ -z "${ONLY_LIST}" ]] && return 0
+  local IFS=","
+  local item
+  for item in ${ONLY_LIST}; do
+    [[ "${item}" == "${target}" ]] && return 0
+  done
+  return 1
+}
+
+# Report accumulation
+declare -a REPORT_ROWS=()
+declare -a REPORT_NOTES=()
+
+add_row() {
+  local name="$1" branch="$2" mode="$3" dirty="$4" status="$5" build="$6" notes="$7"
+  REPORT_ROWS+=("| \`${name}\` | \`${branch}\` | \`${mode}\` | ${dirty} | ${status} | ${build} | ${notes} |")
+}
+
+add_note() {
+  REPORT_NOTES+=("$1")
+}
+
+# Clean up any untracked files belonging to stash^3 that are not tracked in HEAD
+clean_stash_untracked_leftovers() {
+  local wt_dir="$1"
+  local stash_ref="$2"
+  if git -C "${wt_dir}" rev-parse --verify --quiet "${stash_ref}^3" >/dev/null 2>&1; then
+    while IFS= read -r -d '' uf; do
+      if ! git -C "${wt_dir}" ls-files --error-unmatch -- "${uf}" >/dev/null 2>&1; then
+        rm -f "${wt_dir}/${uf}"
+      fi
+    done < <(git -C "${wt_dir}" ls-tree -r -z --name-only "${stash_ref}^3")
+  fi
+}
+
+# Stash dirty state (staged + unstaged + untracked) into a private per-worktree ref
+# Sets global: HAD_STASH, STASH_REF, PRE_STATUS
+stash_dirty_state() {
+  local wt_dir="$1"
+  local name="$2"
+  HAD_STASH=0
+  STASH_REF="refs/wt-sync-stash/${name}"
+  PRE_STATUS="$(git -C "${wt_dir}" status --porcelain=v1 -uall)"
+
+  if [[ -z "${PRE_STATUS}" ]]; then
+    return 0
+  fi
+
+  local tag="wt-sync-autostash:${name}:${RUN_STAMP}"
+  if ! git -C "${wt_dir}" stash push --include-untracked -m "${tag}" >/dev/null 2>&1; then
+    return 1
+  fi
+
+  local stash_oid
+  stash_oid="$(git -C "${wt_dir}" rev-parse --verify refs/stash)"
+  local stash_subj
+  stash_subj="$(git -C "${wt_dir}" log -1 --format=%s "${stash_oid}")"
+  if [[ "${stash_subj}" != *"${tag}"* ]]; then
+    echo "Error: top stash subject mismatch (${stash_subj}); refusing to proceed." >&2
+    return 1
+  fi
+
+  git -C "${wt_dir}" update-ref "${STASH_REF}" "${stash_oid}"
+  git -C "${wt_dir}" stash drop stash@{0} >/dev/null 2>&1
+  HAD_STASH=1
+
+  local post_stash_status
+  post_stash_status="$(git -C "${wt_dir}" status --porcelain=v1 -uall)"
+  if [[ -n "${post_stash_status}" ]]; then
+    echo "Error: working tree still dirty after stash in ${wt_dir}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Restore dirty state onto current HEAD; if applying fails (WIP conflicts with new main),
+# roll back losslessly to orig_sha and restore the exact pre-sync staged/unstaged/untracked state.
+# Returns:
+#   0 = restored onto current HEAD (or no stash needed)
+#   2 = WIP conflicted with new HEAD -> rolled back to orig_sha and restored identically
+#   1 = unexpected restore failure (STASH_REF is preserved!)
+restore_dirty_state_or_rollback() {
+  local wt_dir="$1"
+  local name="$2"
+  local orig_sha="$3"
+  local cur_sha
+  cur_sha="$(git -C "${wt_dir}" rev-parse HEAD)"
+
+  if [[ "${HAD_STASH}" -eq 0 ]]; then
+    return 0
+  fi
+
+  if git -C "${wt_dir}" stash apply --index "${STASH_REF}" >/dev/null 2>&1; then
+    git -C "${wt_dir}" update-ref -d "${STASH_REF}"
+    HAD_STASH=0
+    return 0
+  fi
+
+  # Apply failed on merged HEAD -> save merged commit if different, roll back to orig_sha, restore identically
+  if [[ "${cur_sha}" != "${orig_sha}" ]]; then
+    git -C "${wt_dir}" update-ref "refs/wt-sync-merged/${name}/${RUN_STAMP}" "${cur_sha}" || true
+  fi
+
+  git -C "${wt_dir}" reset --hard "${orig_sha}" >/dev/null 2>&1
+  clean_stash_untracked_leftovers "${wt_dir}" "${STASH_REF}"
+
+  if git -C "${wt_dir}" stash apply --index "${STASH_REF}" >/dev/null 2>&1; then
+    local rb_status
+    rb_status="$(git -C "${wt_dir}" status --porcelain=v1 -uall)"
+    if [[ "${rb_status}" == "${PRE_STATUS}" ]]; then
+      git -C "${wt_dir}" update-ref -d "${STASH_REF}"
+      HAD_STASH=0
+      return 2
+    fi
+  fi
+
+  return 1
+}
+
+# Restore dirty state directly onto orig_sha (used after aborting a failed merge/rebase)
+abort_and_restore_orig() {
+  local wt_dir="$1"
+  local git_dir="$2"
+  local orig_sha="$3"
+
+  if [[ -f "${git_dir}/MERGE_HEAD" ]]; then
+    git -C "${wt_dir}" merge --abort >/dev/null 2>&1 || true
+  fi
+  if [[ -d "${git_dir}/rebase-merge" || -d "${git_dir}/rebase-apply" ]]; then
+    git -C "${wt_dir}" rebase --abort >/dev/null 2>&1 || true
+  fi
+
+  git -C "${wt_dir}" reset --hard "${orig_sha}" >/dev/null 2>&1 || true
+  # Remove only stray untracked files left behind by failed merge/agy
+  # (user's untracked files are safely in STASH_REF; empty untracked dirs stay untouched)
+  while IFS= read -r -d '' entry; do
+    if [[ "${entry}" == "?? "* ]]; then
+      rm -f "${wt_dir}/${entry#?? }"
+    fi
+  done < <(git -C "${wt_dir}" status --porcelain=v1 -z -uall)
+
+  if [[ "${HAD_STASH}" -eq 1 ]]; then
+    if git -C "${wt_dir}" stash apply --index "${STASH_REF}" >/dev/null 2>&1; then
+      git -C "${wt_dir}" update-ref -d "${STASH_REF}"
+      HAD_STASH=0
+      return 0
+    else
+      return 1
+    fi
+  fi
+  return 0
+}
+
+run_wt_build() {
+  local name="$1"
+  local log_file="$2"
+  local bdir="${BUILD_ROOT}/${name}"
+  if [[ ! -f "${bdir}/build.ninja" ]]; then
+    echo "no-build-dir"
+    return 0
+  fi
+  local targets_str="${WT_TARGETS[${name}]:-}"
+  local rc=0
+  if [[ -n "${targets_str}" ]]; then
+    # shellcheck disable=SC2086
+    "${WT_BIN}" build "${name}" ${targets_str} >"${log_file}" 2>&1 || rc=$?
+  else
+    "${WT_BIN}" build "${name}" >"${log_file}" 2>&1 || rc=$?
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "pass"
+    return 0
+  else
+    echo "fail"
+    return 1
+  fi
+}
+
+has_conflict_markers_in_commit() {
+  local wt_dir="$1"
+  local orig_sha="$2"
+  # Check `git diff --check` for leftover conflict markers across changed files
+  if git -C "${wt_dir}" diff --check "${orig_sha}..HEAD" 2>&1 | grep -q "leftover conflict marker"; then
+    return 0
+  fi
+  return 1
+}
+
+invoke_agy_for_conflict() {
+  local name="$1"
+  local wt_dir="$2"
+  local branch="$3"
+  local mode="$4"
+  local main_sha="$5"
+  local orig_sha="$6"
+  local backup_ref="$7"
+  local conflict_files="$8"
+  local agy_json="$9"
+  local agy_log="${10}"
+  local agy_stderr="${11}"
+
+  local bdir="${BUILD_ROOT}/${name}"
+  local build_instruction=""
+  local targets_str="${WT_TARGETS[${name}]:-}"
+  if [[ -f "${bdir}/build.ninja" ]]; then
+    if [[ -n "${targets_str}" ]]; then
+      build_instruction="After completing the ${mode}, verify compilation by running: ${WT_BIN} build ${name} ${targets_str}"
+    else
+      build_instruction="After completing the ${mode}, verify compilation by running: ${WT_BIN} build ${name}"
+    fi
+  else
+    build_instruction="This worktree has no configured Ninja build directory; do not run cmake or ninja."
+  fi
+
+  local op_complete=""
+  local op_abort=""
+  if [[ "${mode}" == "merge" ]]; then
+    op_complete="Stage resolved files with 'git add' and finish the merge with 'GIT_EDITOR=true git commit --no-edit'."
+    op_abort="run 'git merge --abort'"
+  else
+    op_complete="Stage resolved files with 'git add' and continue with 'GIT_EDITOR=true git rebase --continue' (repeating if additional commits conflict)."
+    op_abort="run 'git rebase --abort'"
+  fi
+
+  local prompt
+  prompt="$(cat <<EOF
+You are resolving an automated nightly Git ${mode} conflict in an LLVM worktree.
+
+Context:
+- Worktree path: ${wt_dir}
+- Branch: ${branch}
+- Target main branch: ${MAIN_BRANCH} (${main_sha})
+- Original branch HEAD before sync: ${orig_sha} (backup ref: ${backup_ref})
+- Conflicted files:
+${conflict_files}
+
+Instructions:
+1. Inspect the branch's commits (e.g. 'git log --oneline ${MAIN_BRANCH}..${orig_sha}' and 'git show') and the conflicting upstream changes on '${MAIN_BRANCH}' to understand both sides' intent.
+2. Resolve all conflicts cleanly, preserving the branch's intended behavior while adapting to upstream '${MAIN_BRANCH}' changes.
+3. ${op_complete}
+4. ${build_instruction}
+   If compilation fails due to a small upstream API rename/signature change directly related to this ${mode}, fix it and amend/commit so the tree is clean and builds.
+5. Verify 'git status --porcelain' is completely clean and no conflict markers remain.
+
+Hard Safety Rules:
+- NEVER run 'git push' or modify any remote.
+- NEVER modify ${MAIN_REPO} or any other worktree.
+- NEVER modify or delete refs under refs/wt-sync-stash/* or refs/wt-sync-backup/*.
+- Do NOT create stray untracked files in the worktree.
+- If the conflict is semantically ambiguous, requires architectural redesign, or cannot compile cleanly, ${op_abort} (leaving HEAD at ${orig_sha}) and clearly explain why in your final response.
+
+In your final response, concisely summarize: (1) what conflicted, (2) how you resolved it (or why you aborted), and (3) build verification result.
+EOF
+)"
+
+  local rc=0
+  (
+    cd "${wt_dir}" && \
+    agy -p "${prompt}" \
+      --model "${AGY_MODEL}" \
+      --dangerously-skip-permissions \
+      --print-timeout "${AGY_TIMEOUT}" \
+      --add-dir "${LLVM_DEV_ROOT}" \
+      --add-dir "${MAIN_REPO}" \
+      --output-format json \
+      --log-file "${agy_log}" \
+      >"${agy_json}" 2>"${agy_stderr}"
+  ) || rc=$?
+  return "${rc}"
+}
+
+prune_old_backups() {
+  [[ "${BACKUP_RETENTION_DAYS}" =~ ^[0-9]+$ ]] || return 0
+  local cutoff_epoch
+  cutoff_epoch="$(( $(date +%s) - BACKUP_RETENTION_DAYS * 86400 ))"
+  local refname stamp dt_str ref_epoch
+  while IFS= read -r refname; do
+    [[ -n "${refname}" ]] || continue
+    stamp="${refname##*/}"
+    if [[ "${stamp}" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})$ ]]; then
+      dt_str="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+      ref_epoch="$(date -d "${dt_str}" +%s 2>/dev/null || echo 0)"
+      if [[ "${ref_epoch}" -gt 0 && "${ref_epoch}" -lt "${cutoff_epoch}" ]]; then
+        git -C "${MAIN_REPO}" update-ref -d "${refname}" || true
+      fi
+    fi
+  done < <(git -C "${MAIN_REPO}" for-each-ref --format='%(refname)' refs/wt-sync-backup refs/wt-sync-merged refs/wt-sync-failed 2>/dev/null || true)
+}
+
+# ==============================================================================
+# PHASE 1: Sync main + warm sccache
+# ==============================================================================
+MAIN_BEFORE="$(git -C "${MAIN_REPO}" rev-parse --short HEAD)"
+MAIN_AFTER="${MAIN_BEFORE}"
+MAIN_SYNC_STATUS="skipped (--no-main-fetch)"
+MAIN_BUILD_STATUS="skipped"
+SCCACHE_STATS=""
+
+log "=== wt-sync starting (run ${RUN_STAMP}, dry_run=${DRY_RUN}) ==="
+
+MAIN_CUR_BRANCH="$(git -C "${MAIN_REPO}" symbolic-ref --quiet --short HEAD || true)"
+if [[ "${MAIN_CUR_BRANCH}" != "${MAIN_BRANCH}" ]]; then
+  log "ERROR: ${MAIN_REPO} is on '${MAIN_CUR_BRANCH:-DETACHED}', expected '${MAIN_BRANCH}'. Aborting."
+  exit 1
+fi
+
+if [[ "${NO_MAIN_FETCH}" -eq 0 ]]; then
+  if ! git -C "${MAIN_REPO}" diff --quiet || ! git -C "${MAIN_REPO}" diff --cached --quiet; then
+    log "ERROR: ${MAIN_REPO} has uncommitted tracked changes. Refusing to fast-forward ${MAIN_BRANCH}."
+    exit 1
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would fetch ${UPSTREAM_REMOTE}/${MAIN_BRANCH} and ff-only merge into ${MAIN_BRANCH}"
+    MAIN_SYNC_STATUS="dry-run"
+  else
+    log "Fetching ${UPSTREAM_REMOTE} ${MAIN_BRANCH}..."
+    git -C "${MAIN_REPO}" fetch "${UPSTREAM_REMOTE}" "${MAIN_BRANCH}" >"${RUN_LOG_DIR}/main-fetch.log" 2>&1
+    log "Fast-forwarding ${MAIN_BRANCH} to ${UPSTREAM_REMOTE}/${MAIN_BRANCH}..."
+    if git -C "${MAIN_REPO}" merge --ff-only "${UPSTREAM_REMOTE}/${MAIN_BRANCH}" >"${RUN_LOG_DIR}/main-merge.log" 2>&1; then
+      MAIN_AFTER="$(git -C "${MAIN_REPO}" rev-parse --short HEAD)"
+      if [[ "${MAIN_BEFORE}" == "${MAIN_AFTER}" ]]; then
+        MAIN_SYNC_STATUS="up-to-date (${MAIN_AFTER})"
+      else
+        MAIN_SYNC_STATUS="updated (${MAIN_BEFORE} -> ${MAIN_AFTER})"
+      fi
+      log "Main sync: ${MAIN_SYNC_STATUS}"
+    else
+      log "ERROR: Failed to fast-forward ${MAIN_BRANCH} to ${UPSTREAM_REMOTE}/${MAIN_BRANCH}. See ${RUN_LOG_DIR}/main-merge.log"
+      exit 1
+    fi
+  fi
+fi
+
+MAIN_SHA="$(git -C "${MAIN_REPO}" rev-parse "${MAIN_BRANCH}")"
+MAIN_SHORT="$(git -C "${MAIN_REPO}" rev-parse --short "${MAIN_SHA}")"
+
+if [[ "${NO_MAIN_BUILD}" -eq 0 && "${MAIN_BUILD_CMD}" != "none" ]]; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would build main (${MAIN_BUILD_CMD}) to warm sccache"
+    MAIN_BUILD_STATUS="dry-run"
+  else
+    if [[ ! -f "${BUILD_ROOT}/main/build.ninja" ]]; then
+      log "Configuring ${BUILD_ROOT}/main..."
+      "${LLVM_BUILD_BIN}" -s "${MAIN_REPO}" -b "${BUILD_ROOT}/main" configure >"${RUN_LOG_DIR}/main-configure.log" 2>&1
+    fi
+    log "Building main (${MAIN_BUILD_CMD}) to warm sccache..."
+    main_build_rc=0
+    case "${MAIN_BUILD_CMD}" in
+      tools)
+        "${LLVM_BUILD_BIN}" -s "${MAIN_REPO}" -b "${BUILD_ROOT}/main" tools >"${RUN_LOG_DIR}/main-build.log" 2>&1 || main_build_rc=$?
+        ;;
+      test-deps-all)
+        "${LLVM_BUILD_BIN}" -s "${MAIN_REPO}" -b "${BUILD_ROOT}/main" test-deps all >"${RUN_LOG_DIR}/main-build.log" 2>&1 || main_build_rc=$?
+        ;;
+      *)
+        log "Unknown MAIN_BUILD_CMD='${MAIN_BUILD_CMD}', running tools"
+        "${LLVM_BUILD_BIN}" -s "${MAIN_REPO}" -b "${BUILD_ROOT}/main" tools >"${RUN_LOG_DIR}/main-build.log" 2>&1 || main_build_rc=$?
+        ;;
+    esac
+    if [[ "${main_build_rc}" -eq 0 ]]; then
+      MAIN_BUILD_STATUS="pass (${MAIN_BUILD_CMD})"
+      git -C "${MAIN_REPO}" update-ref "refs/llvm-dev/warm-base" "${MAIN_SHA}"
+      log "Main build succeeded; updated refs/llvm-dev/warm-base -> ${MAIN_SHORT}."
+    else
+      MAIN_BUILD_STATUS="FAIL (exit ${main_build_rc}; see ${RUN_LOG_DIR}/main-build.log)"
+      log "WARNING: Main build failed (exit ${main_build_rc}), continuing to worktree sync."
+    fi
+  fi
+fi
+
+# ==============================================================================
+# PHASE 2: Sync each managed worktree
+# ==============================================================================
+shopt -s nullglob
+for WT_DIR in "${WT_ROOT}/"*; do
+  [[ -d "${WT_DIR}" ]] || continue
+  NAME="$(basename "${WT_DIR}")"
+  in_only_list "${NAME}" || continue
+
+  MODE="${WT_MODE[${NAME}]:-${DEFAULT_MODE}}"
+  BRANCH="$(git -C "${WT_DIR}" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "DETACHED")"
+  GIT_DIR="$(git -C "${WT_DIR}" rev-parse --absolute-git-dir 2>/dev/null || echo "")"
+
+  if [[ -z "${GIT_DIR}" ]]; then
+    log "[${NAME}] SKIPPED: not a valid git worktree"
+    add_row "${NAME}" "-" "${MODE}" "-" "SKIPPED" "-" "not a valid git worktree"
+    continue
+  fi
+
+  if [[ "${MODE}" == "skip" ]]; then
+    log "[${NAME}] SKIPPED (configured in wt-sync.conf)"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "-" "SKIPPED" "-" "configured skip"
+    continue
+  fi
+
+  if [[ "${BRANCH}" == "DETACHED" ]]; then
+    log "[${NAME}] SKIPPED: detached HEAD"
+    add_row "${NAME}" "DETACHED" "${MODE}" "-" "SKIPPED" "-" "detached HEAD"
+    continue
+  fi
+
+  if [[ "${BRANCH}" == "${MAIN_BRANCH}" ]]; then
+    log "[${NAME}] SKIPPED: on ${MAIN_BRANCH}"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "-" "SKIPPED" "-" "on ${MAIN_BRANCH}"
+    continue
+  fi
+
+  # Check for in-progress git operations (note: git may leave stale REBASE_HEAD after completion,
+  # so active rebases are detected via rebase-merge / rebase-apply directories)
+  if [[ -f "${GIT_DIR}/MERGE_HEAD" || -f "${GIT_DIR}/CHERRY_PICK_HEAD" || -f "${GIT_DIR}/REVERT_HEAD" || -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" || -f "${GIT_DIR}/BISECT_LOG" ]]; then
+    log "[${NAME}] SKIPPED: in-progress git operation detected"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "-" "SKIPPED" "-" "in-progress git op"
+    continue
+  fi
+
+  # Refuse to overwrite an existing leftover stash ref from an interrupted run
+  if git -C "${WT_DIR}" rev-parse --verify --quiet "refs/wt-sync-stash/${NAME}" >/dev/null 2>&1; then
+    log "[${NAME}] SKIPPED: leftover refs/wt-sync-stash/${NAME} exists"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "unknown" "SKIPPED" "-" "leftover \`refs/wt-sync-stash/${NAME}\`"
+    continue
+  fi
+
+  # Check if already synced with main
+  if git -C "${WT_DIR}" merge-base --is-ancestor "${MAIN_SHA}" HEAD; then
+    log "[${NAME}] UP_TO_DATE (already contains ${MAIN_SHORT})"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "untouched" "UP_TO_DATE" "-" "already contains \`${MAIN_SHORT}\`"
+    continue
+  fi
+
+  # Summarize dirty state
+  STATUS_NOW="$(git -C "${WT_DIR}" status --porcelain=v1 -uall)"
+  if [[ -z "${STATUS_NOW}" ]]; then
+    DIRTY_LABEL="clean"
+  else
+    DIRTY_COUNT="$(printf '%s\n' "${STATUS_NOW}" | wc -l)"
+    DIRTY_LABEL="dirty (${DIRTY_COUNT} items)"
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    local_has_build="no"
+    [[ -f "${BUILD_ROOT}/${NAME}/build.ninja" ]] && local_has_build="yes"
+    log "[${NAME}] [dry-run] Would ${MODE} ${MAIN_BRANCH} (${MAIN_SHORT}) | ${DIRTY_LABEL} | build_dir=${local_has_build}"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_LABEL}" "DRY_RUN" "${local_has_build}" "would ${MODE} \`${MAIN_SHORT}\`"
+    continue
+  fi
+
+  ORIG_SHA="$(git -C "${WT_DIR}" rev-parse HEAD)"
+  ORIG_SHORT="$(git -C "${WT_DIR}" rev-parse --short "${ORIG_SHA}")"
+  BACKUP_REF="refs/wt-sync-backup/${NAME}/${RUN_STAMP}"
+  git -C "${WT_DIR}" update-ref "${BACKUP_REF}" "${ORIG_SHA}"
+
+  log "[${NAME}] Syncing (${MODE} ${MAIN_BRANCH}@${MAIN_SHORT}, from ${ORIG_SHORT}, ${DIRTY_LABEL})..."
+
+  HAD_STASH=0
+  STASH_REF="refs/wt-sync-stash/${NAME}"
+  PRE_STATUS=""
+  if ! stash_dirty_state "${WT_DIR}" "${NAME}"; then
+    log "[${NAME}] ERROR: failed to stash dirty state; skipping safely"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_LABEL}" "ERROR" "-" "failed to stash dirty state"
+    continue
+  fi
+
+  OP_LOG="${RUN_LOG_DIR}/${NAME}-${MODE}.log"
+  OP_RC=0
+  if [[ "${MODE}" == "merge" ]]; then
+    git -C "${WT_DIR}" merge --no-edit "${MAIN_BRANCH}" >"${OP_LOG}" 2>&1 || OP_RC=$?
+  elif [[ "${MODE}" == "rebase" ]]; then
+    git -C "${WT_DIR}" rebase "${MAIN_BRANCH}" >"${OP_LOG}" 2>&1 || OP_RC=$?
+  else
+    log "[${NAME}] ERROR: unsupported mode '${MODE}'"
+    abort_and_restore_orig "${WT_DIR}" "${GIT_DIR}" "${ORIG_SHA}" || true
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_LABEL}" "ERROR" "-" "unsupported mode"
+    continue
+  fi
+
+  # ------------------------------------------------------------------
+  # Case A: Clean merge / rebase (NO CONFLICTS -> NEVER invoke agy!)
+  # ------------------------------------------------------------------
+  if [[ "${OP_RC}" -eq 0 ]]; then
+    NEW_SHORT="$(git -C "${WT_DIR}" rev-parse --short HEAD)"
+    BUILD_RESULT="skipped"
+    if [[ "${NO_WT_BUILD}" -eq 0 && "${BUILD_WORKTREES_AFTER_SYNC}" == "1" ]]; then
+      if [[ -f "${BUILD_ROOT}/${NAME}/build.ninja" ]]; then
+        log "[${NAME}] Clean ${MODE} -> ${NEW_SHORT}. Running incremental build..."
+        BUILD_RESULT="$(run_wt_build "${NAME}" "${RUN_LOG_DIR}/${NAME}-build.log")" || true
+      else
+        BUILD_RESULT="no-build-dir"
+      fi
+    fi
+
+    RESTORE_RC=0
+    restore_dirty_state_or_rollback "${WT_DIR}" "${NAME}" "${ORIG_SHA}" || RESTORE_RC=$?
+    if [[ "${RESTORE_RC}" -eq 0 ]]; then
+      DIRTY_AFTER="$([[ "${DIRTY_LABEL}" == "clean" ]] && echo "clean" || echo "preserved (${DIRTY_LABEL})")"
+      log "[${NAME}] DONE: clean ${MODE} (${ORIG_SHORT} -> ${NEW_SHORT}), build=${BUILD_RESULT}, wip=${DIRTY_AFTER}"
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_AFTER}" "SYNCED_CLEAN" "${BUILD_RESULT}" "\`${ORIG_SHORT}\` -> \`${NEW_SHORT}\` (backup \`${BACKUP_REF}\`)"
+    elif [[ "${RESTORE_RC}" -eq 2 ]]; then
+      log "[${NAME}] ROLLED BACK: uncommitted WIP conflicted with ${MAIN_BRANCH}; restored pre-sync state identically."
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "preserved (rolled back)" "WIP_CONFLICT_ROLLED_BACK" "-" "WIP conflicted with \`${MAIN_SHORT}\`; rolled back to \`${ORIG_SHORT}\` (merged tree saved at \`refs/wt-sync-merged/${NAME}/${RUN_STAMP}\`)"
+    else
+      log "[${NAME}] ERROR: failed to restore stash! Preserved at ${STASH_REF}"
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "STASH_SAVED" "RESTORE_ERROR" "-" "stash preserved at \`${STASH_REF}\`"
+    fi
+    continue
+  fi
+
+  # ------------------------------------------------------------------
+  # Case B: Merge / rebase exited non-zero -> check for real conflict
+  # ------------------------------------------------------------------
+  IS_CONFLICT=0
+  if [[ "${MODE}" == "merge" && -f "${GIT_DIR}/MERGE_HEAD" ]]; then
+    IS_CONFLICT=1
+  elif [[ "${MODE}" == "rebase" && ( -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ) ]]; then
+    IS_CONFLICT=1
+  fi
+
+  if [[ "${IS_CONFLICT}" -eq 0 ]]; then
+    log "[${NAME}] ERROR: ${MODE} failed without conflict state (see ${OP_LOG}). Restoring."
+    abort_and_restore_orig "${WT_DIR}" "${GIT_DIR}" "${ORIG_SHA}" || true
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "restored" "ERROR" "-" "${MODE} failed; see \`${OP_LOG}\`"
+    continue
+  fi
+
+  CONFLICT_FILES="$(git -C "${WT_DIR}" diff --name-only --diff-filter=U || true)"
+  CONFLICT_COUNT="$(printf '%s\n' "${CONFLICT_FILES}" | sed '/^$/d' | wc -l)"
+  log "[${NAME}] CONFLICT detected in ${CONFLICT_COUNT} file(s)."
+
+  if [[ "${NO_AGY}" -eq 1 ]]; then
+    log "[${NAME}] --no-agy set; aborting ${MODE} and restoring original state."
+    abort_and_restore_orig "${WT_DIR}" "${GIT_DIR}" "${ORIG_SHA}" || true
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "restored" "CONFLICT_ABORTED" "-" "${CONFLICT_COUNT} conflicted file(s); \`--no-agy\`"
+    continue
+  fi
+
+  AGY_JSON="${RUN_LOG_DIR}/${NAME}-agy.json"
+  AGY_LOG="${RUN_LOG_DIR}/${NAME}-agy.log"
+  AGY_STDERR="${RUN_LOG_DIR}/${NAME}-agy.stderr"
+
+  log "[${NAME}] Launching agy (${AGY_MODEL}, timeout ${AGY_TIMEOUT}) to resolve ${CONFLICT_COUNT} conflicted file(s)..."
+  AGY_RC=0
+  invoke_agy_for_conflict \
+    "${NAME}" "${WT_DIR}" "${BRANCH}" "${MODE}" "${MAIN_SHA}" "${ORIG_SHA}" \
+    "${BACKUP_REF}" "${CONFLICT_FILES}" "${AGY_JSON}" "${AGY_LOG}" "${AGY_STDERR}" || AGY_RC=$?
+
+  # Strict post-agy verification
+  VERIFY_OK=1
+  VERIFY_REASON=""
+  if [[ "${AGY_RC}" -ne 0 ]]; then
+    VERIFY_OK=0
+    VERIFY_REASON="agy exited with code ${AGY_RC}"
+  elif [[ -f "${GIT_DIR}/MERGE_HEAD" || -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]; then
+    VERIFY_OK=0
+    VERIFY_REASON="git ${MODE} still in progress after agy"
+  elif ! git -C "${WT_DIR}" merge-base --is-ancestor "${MAIN_SHA}" HEAD; then
+    VERIFY_OK=0
+    VERIFY_REASON="agy aborted or did not include ${MAIN_SHORT}"
+  elif [[ -n "$(git -C "${WT_DIR}" status --porcelain=v1 -uall)" ]]; then
+    VERIFY_OK=0
+    VERIFY_REASON="working tree not clean after agy"
+  elif has_conflict_markers_in_commit "${WT_DIR}" "${ORIG_SHA}"; then
+    VERIFY_OK=0
+    VERIFY_REASON="leftover conflict markers detected"
+  fi
+
+  BUILD_RESULT="no-build-dir"
+  if [[ "${VERIFY_OK}" -eq 1 && "${NO_WT_BUILD}" -eq 0 && -f "${BUILD_ROOT}/${NAME}/build.ninja" ]]; then
+    log "[${NAME}] Verifying build after agy conflict resolution..."
+    if ! BUILD_RESULT="$(run_wt_build "${NAME}" "${RUN_LOG_DIR}/${NAME}-build.log")"; then
+      VERIFY_OK=0
+      VERIFY_REASON="post-agy build failed (see ${RUN_LOG_DIR}/${NAME}-build.log)"
+    fi
+  fi
+
+  # Extract short summary from agy JSON if available
+  AGY_CONV_ID=""
+  AGY_SUMMARY=""
+  if [[ -s "${AGY_JSON}" ]] && command -v python3 >/dev/null 2>&1; then
+    AGY_CONV_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("conversation_id",""))' "${AGY_JSON}" 2>/dev/null || true)"
+    AGY_SUMMARY="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("response","").strip(); print(s[:1200])' "${AGY_JSON}" 2>/dev/null || true)"
+  fi
+
+  if [[ "${VERIFY_OK}" -eq 1 ]]; then
+    NEW_SHORT="$(git -C "${WT_DIR}" rev-parse --short HEAD)"
+    RESTORE_RC=0
+    restore_dirty_state_or_rollback "${WT_DIR}" "${NAME}" "${ORIG_SHA}" || RESTORE_RC=$?
+    if [[ "${RESTORE_RC}" -eq 0 ]]; then
+      DIRTY_AFTER="$([[ "${DIRTY_LABEL}" == "clean" ]] && echo "clean" || echo "preserved (${DIRTY_LABEL})")"
+      log "[${NAME}] RESOLVED BY AGY: ${ORIG_SHORT} -> ${NEW_SHORT}, build=${BUILD_RESULT}, wip=${DIRTY_AFTER}"
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_AFTER}" "CONFLICT_RESOLVED_BY_AGY" "${BUILD_RESULT}" "\`${ORIG_SHORT}\` -> \`${NEW_SHORT}\` (backup \`${BACKUP_REF}\`, agy \`${AGY_CONV_ID:-n/a}\`)"
+    elif [[ "${RESTORE_RC}" -eq 2 ]]; then
+      log "[${NAME}] AGY resolved commit conflict, but uncommitted WIP conflicted with ${MAIN_BRANCH}; rolled back losslessly."
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "preserved (rolled back)" "WIP_CONFLICT_ROLLED_BACK" "${BUILD_RESULT}" "agy resolved commit conflict (saved at \`refs/wt-sync-merged/${NAME}/${RUN_STAMP}\`), but WIP conflicted; rolled back to \`${ORIG_SHORT}\`"
+    else
+      log "[${NAME}] ERROR: agy resolved conflict, but stash restore failed! Preserved at ${STASH_REF}"
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "STASH_SAVED" "RESTORE_ERROR" "${BUILD_RESULT}" "stash preserved at \`${STASH_REF}\`"
+    fi
+  else
+    # Save agy's commit if it made one before failing build/verification
+    CUR_SHA="$(git -C "${WT_DIR}" rev-parse HEAD)"
+    FAILED_REF_NOTE=""
+    if [[ "${CUR_SHA}" != "${ORIG_SHA}" ]]; then
+      git -C "${WT_DIR}" update-ref "refs/wt-sync-failed/${NAME}/${RUN_STAMP}" "${CUR_SHA}" || true
+      FAILED_REF_NOTE=", failed attempt saved at \`refs/wt-sync-failed/${NAME}/${RUN_STAMP}\`"
+    fi
+    log "[${NAME}] AGY RESOLUTION FAILED (${VERIFY_REASON}); aborting and restoring ${ORIG_SHORT}."
+    abort_and_restore_orig "${WT_DIR}" "${GIT_DIR}" "${ORIG_SHA}" || true
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "restored" "CONFLICT_FAILED" "${BUILD_RESULT}" "${VERIFY_REASON}${FAILED_REF_NOTE}"
+  fi
+
+  add_note "$(cat <<EOF
+### \`${NAME}\` (\`${BRANCH}\`) — Conflict Resolution Details
+- **Conflicted files**: $(printf '%s' "${CONFLICT_FILES}" | tr '\n' ' ')
+- **Model**: \`${AGY_MODEL}\` | **Conversation ID**: \`${AGY_CONV_ID:-unknown}\`
+- **Verification**: $([[ "${VERIFY_OK}" -eq 1 ]] && echo "PASSED" || echo "FAILED (${VERIFY_REASON})")
+- **Rollback**: \`git -C ${WT_DIR} reset --hard ${BACKUP_REF}\`
+- **Logs**: \`${AGY_JSON}\`, \`${AGY_LOG}\`
+
+${AGY_SUMMARY:-_(no summary captured)_}
+EOF
+)"
+done
+shopt -u nullglob
+
+# ==============================================================================
+# PHASE 3: Prune old backups & write Markdown report
+# ==============================================================================
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  prune_old_backups
+fi
+
+if [[ "${DRY_RUN}" -eq 0 && -x "${LLVM_BUILD_BIN}" ]]; then
+  SCCACHE_STATS="$("${LLVM_BUILD_BIN}" stats 2>/dev/null || true)"
+fi
+
+RUN_END_EPOCH="$(date +%s)"
+DURATION="$(( RUN_END_EPOCH - RUN_START_EPOCH ))"
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  log "=== wt-sync dry-run finished in ${DURATION}s (no files modified) ==="
+  exit 0
+fi
+
+{
+  echo "# Daily LLVM Worktree Sync Report (${RUN_DATE})"
+  echo ""
+  echo "- **Run ID**: \`${RUN_STAMP}\` (duration: ${DURATION}s, dry-run: \`${DRY_RUN}\`)"
+  echo "- **Main branch**: \`${MAIN_BRANCH}\` — ${MAIN_SYNC_STATUS}"
+  echo "- **Main hot-cache build**: ${MAIN_BUILD_STATUS}"
+  echo "- **Conflict resolver**: \`agy --model ${AGY_MODEL}\` (invoked only on conflicts)"
+  echo "- **Logs directory**: \`${RUN_LOG_DIR}\`"
+  echo ""
+  echo "## Worktree Summary"
+  echo ""
+  echo "| Worktree | Branch | Mode | Dirty State | Status | Build | Notes |"
+  echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+  for row in "${REPORT_ROWS[@]}"; do
+    echo "${row}"
+  done
+
+  if [[ "${#REPORT_NOTES[@]}" -gt 0 ]]; then
+    echo ""
+    echo "## Conflict Details"
+    echo ""
+    for note in "${REPORT_NOTES[@]}"; do
+      echo "${note}"
+      echo ""
+    done
+  fi
+
+  if [[ -n "${SCCACHE_STATS}" ]]; then
+    echo ""
+    echo "## sccache Stats"
+    echo ""
+    echo '```text'
+    echo "${SCCACHE_STATS}"
+    echo '```'
+  fi
+} > "${REPORT_FILE}"
+
+ln -sfn "${REPORT_FILE}" "${LOG_ROOT}/latest.md"
+log "=== wt-sync finished in ${DURATION}s. Report: ${REPORT_FILE} ==="
