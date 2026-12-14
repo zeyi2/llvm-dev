@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Daily LLVM Worktree Sync at 02:00
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=false
+Unit=llvm-wt-sync.service
+
+[Install]
+WantedBy=timers.target

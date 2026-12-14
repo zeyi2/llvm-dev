@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily LLVM upstream sync, sccache warm, and worktree merge
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/mitchell/Projects/llvm-dev
+Environment=PATH=/home/mitchell/Projects/llvm-dev/bin:/home/mitchell/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SCCACHE_DIR=/home/mitchell/Projects/llvm-dev/cache/sccache
+Environment=SCCACHE_CACHE_SIZE=50G
+ExecStart=/home/mitchell/Projects/llvm-dev/bin/wt sync
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=4h

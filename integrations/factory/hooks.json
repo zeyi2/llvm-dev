@@ -1,0 +1,14 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "*",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "/home/mitchell/Projects/llvm-dev/bin/llvm-agent-guard.py",
+          "timeout": 10
+        }
+      ]
+    }
+  ]
+}
