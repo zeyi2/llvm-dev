@@ -114,7 +114,7 @@ For **any PR branch other than `main`**, use `/home/mitchell/Projects/llvm-dev/b
 
 # Sync upstream/main, warm sccache, and merge main into managed worktrees (runs nightly at 02:00)
 /home/mitchell/Projects/llvm-dev/bin/wt sync --dry-run
-/home/mitchell/Projects/llvm-dev/bin/wt sync [--only <a,b>] [--no-main-fetch] [--no-main-build] [--no-wt-build] [--no-agy]
+/home/mitchell/Projects/llvm-dev/bin/wt sync [--only <a,b>] [--no-main-fetch] [--no-main-build] [--no-wt-build] [--no-amp]
 
 # Remove a finished worktree and its build dir (ONLY after asking the user)
 /home/mitchell/Projects/llvm-dev/bin/wt remove <branch>
@@ -125,7 +125,7 @@ For **any PR branch other than `main`**, use `/home/mitchell/Projects/llvm-dev/b
 - A `systemd --user` timer (`llvm-wt-sync.timer` -> `llvm-wt-sync.service`) runs `wt sync` daily at **02:00**:
   1. Fetches `upstream/main`, fast-forwards `/home/mitchell/Projects/llvm-project` (`main`), builds `tools` to warm `sccache`, and updates `refs/llvm-dev/warm-base` to that warmed commit.
   2. Merges `main` into each managed worktree (default mode `merge`), **preserving staged, unstaged, and untracked files identically** via a private stash ref (`refs/wt-sync-stash/<name>`). If uncommitted WIP conflicts with `main`, the worktree is rolled back losslessly to its pre-sync state.
-  3. **Only on merge/rebase conflicts**, invokes `agy --model gemini-4-neon-high` to resolve and verify; if resolution or build verification fails, aborts and restores the original state. Never pushes.
+  3. **Only on merge/rebase conflicts**, invokes `amp --model openai/gpt-6.3-astra` to resolve and verify; if resolution or build verification fails, aborts and restores the original state. Never pushes.
 - **Configuration**: `/home/mitchell/Projects/llvm-dev/wt-sync.conf` (zero-config default is `merge`; **add `WT_MODE["<name>"]="skip"` whenever creating a stacked PR or docs-only branch that must not auto-merge `main`**).
 - **Reports & Rollback**: Morning reports live at `/home/mitchell/Projects/llvm-dev/logs/latest.md` (`daily-sync-*.md`). Every synced worktree saves a backup ref at `refs/wt-sync-backup/<name>/<timestamp>` (retained 14 days) and never touches remotes.
 

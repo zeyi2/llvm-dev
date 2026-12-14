@@ -2,8 +2,8 @@
 # /home/mitchell/Projects/llvm-dev/bin/wt-sync
 # Daily upstream sync for main (+ hot sccache warm) and all managed git worktrees.
 # - Preserves staged, unstaged, and untracked files identically across updates.
-# - Never invokes `agy` when there are no conflicts.
-# - On merge/rebase conflicts, invokes `agy` with the configured model to resolve,
+# - Never invokes `amp` when there are no conflicts.
+# - On merge/rebase conflicts, invokes `amp` with the configured model to resolve,
 #   verifies the result, and rolls back losslessly on any failure or timeout.
 set -euo pipefail
 
@@ -26,8 +26,8 @@ UPSTREAM_REMOTE="upstream"
 MAIN_BRANCH="main"
 MAIN_BUILD_CMD="tools"
 BUILD_WORKTREES_AFTER_SYNC="1"
-AGY_MODEL="gemini-4-neon-high"
-AGY_TIMEOUT="20m"
+AMP_MODEL="openai/gpt-6.3-astra"
+AMP_TIMEOUT="20m"
 BACKUP_RETENTION_DAYS="14"
 
 declare -A WT_MODE=()
@@ -38,7 +38,7 @@ DRY_RUN=0
 NO_MAIN_FETCH=0
 NO_MAIN_BUILD=0
 NO_WT_BUILD=0
-NO_AGY=0
+NO_AMP=0
 ONLY_LIST=""
 
 usage() {
@@ -46,11 +46,11 @@ usage() {
 Usage: wt sync [options]
 
 Options:
-  --dry-run           Show planned actions without modifying git or running agy
+  --dry-run           Show planned actions without modifying git or running amp
   --no-main-fetch     Skip fetching upstream and fast-forwarding main
   --no-main-build     Skip building main to warm sccache
   --no-wt-build       Skip incremental post-sync builds for worktrees
-  --no-agy            Do not invoke agy on conflicts (abort and restore instead)
+  --no-amp            Do not invoke amp on conflicts (abort and restore instead)
   --only <a,b,...>    Only sync the specified comma-separated worktree names
   --conf <path>       Use an alternate wt-sync.conf path
   -h, --help          Show this help message
@@ -75,8 +75,8 @@ while [[ $# -gt 0 ]]; do
       NO_WT_BUILD=1
       shift
       ;;
-    --no-agy)
-      NO_AGY=1
+    --no-amp|--no-agy)
+      NO_AMP=1
       shift
       ;;
     --only)
@@ -261,7 +261,7 @@ abort_and_restore_orig() {
   fi
 
   git -C "${wt_dir}" reset --hard "${orig_sha}" >/dev/null 2>&1 || true
-  # Remove only stray untracked files left behind by failed merge/agy
+  # Remove only stray untracked files left behind by failed merge/amp
   # (user's untracked files are safely in STASH_REF; empty untracked dirs stay untouched)
   while IFS= read -r -d '' entry; do
     if [[ "${entry}" == "?? "* ]]; then
@@ -316,7 +316,7 @@ has_conflict_markers_in_commit() {
   return 1
 }
 
-invoke_agy_for_conflict() {
+invoke_amp_for_conflict() {
   local name="$1"
   local wt_dir="$2"
   local branch="$3"
@@ -325,9 +325,9 @@ invoke_agy_for_conflict() {
   local orig_sha="$6"
   local backup_ref="$7"
   local conflict_files="$8"
-  local agy_json="$9"
-  local agy_log="${10}"
-  local agy_stderr="${11}"
+  local amp_json="$9"
+  local amp_log="${10}"
+  local amp_stderr="${11}"
 
   local bdir="${BUILD_ROOT}/${name}"
   local build_instruction=""
@@ -386,15 +386,17 @@ EOF
   local rc=0
   (
     cd "${wt_dir}" && \
-    agy -p "${prompt}" \
-      --model "${AGY_MODEL}" \
-      --dangerously-skip-permissions \
-      --print-timeout "${AGY_TIMEOUT}" \
-      --add-dir "${LLVM_DEV_ROOT}" \
-      --add-dir "${MAIN_REPO}" \
-      --output-format json \
-      --log-file "${agy_log}" \
-      >"${agy_json}" 2>"${agy_stderr}"
+    timeout -k 30s "${AMP_TIMEOUT}" \
+      amp -x "${prompt}" \
+        --model "${AMP_MODEL}" \
+        --dangerously-allow-all \
+        --stream-json \
+        --no-ide \
+        --no-notifications \
+        --no-color \
+        --title "wt-sync: resolve ${mode} conflict in ${name} (${branch})" \
+        --log-file "${amp_log}" \
+        >"${amp_json}" 2>"${amp_stderr}"
   ) || rc=$?
   return "${rc}"
 }
@@ -605,7 +607,7 @@ for WT_DIR in "${WT_ROOT}/"*; do
   fi
 
   # ------------------------------------------------------------------
-  # Case A: Clean merge / rebase (NO CONFLICTS -> NEVER invoke agy!)
+  # Case A: Clean merge / rebase (NO CONFLICTS -> NEVER invoke amp!)
   # ------------------------------------------------------------------
   if [[ "${OP_RC}" -eq 0 ]]; then
     NEW_SHORT="$(git -C "${WT_DIR}" rev-parse --short HEAD)"
@@ -656,38 +658,41 @@ for WT_DIR in "${WT_ROOT}/"*; do
   CONFLICT_COUNT="$(printf '%s\n' "${CONFLICT_FILES}" | sed '/^$/d' | wc -l)"
   log "[${NAME}] CONFLICT detected in ${CONFLICT_COUNT} file(s)."
 
-  if [[ "${NO_AGY}" -eq 1 ]]; then
-    log "[${NAME}] --no-agy set; aborting ${MODE} and restoring original state."
+  if [[ "${NO_AMP}" -eq 1 ]]; then
+    log "[${NAME}] --no-amp set; aborting ${MODE} and restoring original state."
     abort_and_restore_orig "${WT_DIR}" "${GIT_DIR}" "${ORIG_SHA}" || true
-    add_row "${NAME}" "${BRANCH}" "${MODE}" "restored" "CONFLICT_ABORTED" "-" "${CONFLICT_COUNT} conflicted file(s); \`--no-agy\`"
+    add_row "${NAME}" "${BRANCH}" "${MODE}" "restored" "CONFLICT_ABORTED" "-" "${CONFLICT_COUNT} conflicted file(s); \`--no-amp\`"
     continue
   fi
 
-  AGY_JSON="${RUN_LOG_DIR}/${NAME}-agy.json"
-  AGY_LOG="${RUN_LOG_DIR}/${NAME}-agy.log"
-  AGY_STDERR="${RUN_LOG_DIR}/${NAME}-agy.stderr"
+  AMP_JSON="${RUN_LOG_DIR}/${NAME}-amp.jsonl"
+  AMP_LOG="${RUN_LOG_DIR}/${NAME}-amp.log"
+  AMP_STDERR="${RUN_LOG_DIR}/${NAME}-amp.stderr"
 
-  log "[${NAME}] Launching agy (${AGY_MODEL}, timeout ${AGY_TIMEOUT}) to resolve ${CONFLICT_COUNT} conflicted file(s)..."
-  AGY_RC=0
-  invoke_agy_for_conflict \
+  log "[${NAME}] Launching amp (${AMP_MODEL}, timeout ${AMP_TIMEOUT}) to resolve ${CONFLICT_COUNT} conflicted file(s)..."
+  AMP_RC=0
+  invoke_amp_for_conflict \
     "${NAME}" "${WT_DIR}" "${BRANCH}" "${MODE}" "${MAIN_SHA}" "${ORIG_SHA}" \
-    "${BACKUP_REF}" "${CONFLICT_FILES}" "${AGY_JSON}" "${AGY_LOG}" "${AGY_STDERR}" || AGY_RC=$?
+    "${BACKUP_REF}" "${CONFLICT_FILES}" "${AMP_JSON}" "${AMP_LOG}" "${AMP_STDERR}" || AMP_RC=$?
 
-  # Strict post-agy verification
+  # Strict post-amp verification
   VERIFY_OK=1
   VERIFY_REASON=""
-  if [[ "${AGY_RC}" -ne 0 ]]; then
+  if [[ "${AMP_RC}" -eq 124 || "${AMP_RC}" -eq 137 ]]; then
     VERIFY_OK=0
-    VERIFY_REASON="agy exited with code ${AGY_RC}"
+    VERIFY_REASON="amp timed out after ${AMP_TIMEOUT} (exit ${AMP_RC})"
+  elif [[ "${AMP_RC}" -ne 0 ]]; then
+    VERIFY_OK=0
+    VERIFY_REASON="amp exited with code ${AMP_RC}"
   elif [[ -f "${GIT_DIR}/MERGE_HEAD" || -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]; then
     VERIFY_OK=0
-    VERIFY_REASON="git ${MODE} still in progress after agy"
+    VERIFY_REASON="git ${MODE} still in progress after amp"
   elif ! git -C "${WT_DIR}" merge-base --is-ancestor "${MAIN_SHA}" HEAD; then
     VERIFY_OK=0
-    VERIFY_REASON="agy aborted or did not include ${MAIN_SHORT}"
+    VERIFY_REASON="amp aborted or did not include ${MAIN_SHORT}"
   elif [[ -n "$(git -C "${WT_DIR}" status --porcelain=v1 -uall)" ]]; then
     VERIFY_OK=0
-    VERIFY_REASON="working tree not clean after agy"
+    VERIFY_REASON="working tree not clean after amp"
   elif has_conflict_markers_in_commit "${WT_DIR}" "${ORIG_SHA}"; then
     VERIFY_OK=0
     VERIFY_REASON="leftover conflict markers detected"
@@ -695,19 +700,56 @@ for WT_DIR in "${WT_ROOT}/"*; do
 
   BUILD_RESULT="no-build-dir"
   if [[ "${VERIFY_OK}" -eq 1 && "${NO_WT_BUILD}" -eq 0 && -f "${BUILD_ROOT}/${NAME}/build.ninja" ]]; then
-    log "[${NAME}] Verifying build after agy conflict resolution..."
+    log "[${NAME}] Verifying build after amp conflict resolution..."
     if ! BUILD_RESULT="$(run_wt_build "${NAME}" "${RUN_LOG_DIR}/${NAME}-build.log")"; then
       VERIFY_OK=0
-      VERIFY_REASON="post-agy build failed (see ${RUN_LOG_DIR}/${NAME}-build.log)"
+      VERIFY_REASON="post-amp build failed (see ${RUN_LOG_DIR}/${NAME}-build.log)"
     fi
   fi
 
-  # Extract short summary from agy JSON if available
-  AGY_CONV_ID=""
-  AGY_SUMMARY=""
-  if [[ -s "${AGY_JSON}" ]] && command -v python3 >/dev/null 2>&1; then
-    AGY_CONV_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("conversation_id",""))' "${AGY_JSON}" 2>/dev/null || true)"
-    AGY_SUMMARY="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("response","").strip(); print(s[:1200])' "${AGY_JSON}" 2>/dev/null || true)"
+  # Extract thread ID and short summary from amp stream-json (JSONL) if available
+  AMP_THREAD_ID=""
+  AMP_SUMMARY=""
+  if [[ -s "${AMP_JSON}" ]] && command -v python3 >/dev/null 2>&1; then
+    AMP_THREAD_ID="$(python3 -c '
+import json, sys
+tid = ""
+for line in open(sys.argv[1], errors="replace"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        d = json.loads(line)
+    except Exception:
+        continue
+    if d.get("session_id"):
+        tid = d["session_id"]
+print(tid)
+' "${AMP_JSON}" 2>/dev/null || true)"
+    AMP_SUMMARY="$(python3 -c '
+import json, sys
+res, last_text = "", ""
+for line in open(sys.argv[1], errors="replace"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        d = json.loads(line)
+    except Exception:
+        continue
+    if d.get("type") == "result" and isinstance(d.get("result"), str):
+        res = d["result"].strip()
+    elif d.get("type") == "assistant":
+        parts = [
+            c.get("text", "")
+            for c in d.get("message", {}).get("content", [])
+            if isinstance(c, dict) and c.get("type") == "text"
+        ]
+        txt = "\n".join(p for p in parts if p).strip()
+        if txt:
+            last_text = txt
+print((res or last_text)[:1200])
+' "${AMP_JSON}" 2>/dev/null || true)"
   fi
 
   if [[ "${VERIFY_OK}" -eq 1 ]]; then
@@ -716,24 +758,24 @@ for WT_DIR in "${WT_ROOT}/"*; do
     restore_dirty_state_or_rollback "${WT_DIR}" "${NAME}" "${ORIG_SHA}" || RESTORE_RC=$?
     if [[ "${RESTORE_RC}" -eq 0 ]]; then
       DIRTY_AFTER="$([[ "${DIRTY_LABEL}" == "clean" ]] && echo "clean" || echo "preserved (${DIRTY_LABEL})")"
-      log "[${NAME}] RESOLVED BY AGY: ${ORIG_SHORT} -> ${NEW_SHORT}, build=${BUILD_RESULT}, wip=${DIRTY_AFTER}"
-      add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_AFTER}" "CONFLICT_RESOLVED_BY_AGY" "${BUILD_RESULT}" "\`${ORIG_SHORT}\` -> \`${NEW_SHORT}\` (backup \`${BACKUP_REF}\`, agy \`${AGY_CONV_ID:-n/a}\`)"
+      log "[${NAME}] RESOLVED BY AMP: ${ORIG_SHORT} -> ${NEW_SHORT}, build=${BUILD_RESULT}, wip=${DIRTY_AFTER}"
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "${DIRTY_AFTER}" "CONFLICT_RESOLVED_BY_AMP" "${BUILD_RESULT}" "\`${ORIG_SHORT}\` -> \`${NEW_SHORT}\` (backup \`${BACKUP_REF}\`, amp \`${AMP_THREAD_ID:-n/a}\`)"
     elif [[ "${RESTORE_RC}" -eq 2 ]]; then
-      log "[${NAME}] AGY resolved commit conflict, but uncommitted WIP conflicted with ${MAIN_BRANCH}; rolled back losslessly."
-      add_row "${NAME}" "${BRANCH}" "${MODE}" "preserved (rolled back)" "WIP_CONFLICT_ROLLED_BACK" "${BUILD_RESULT}" "agy resolved commit conflict (saved at \`refs/wt-sync-merged/${NAME}/${RUN_STAMP}\`), but WIP conflicted; rolled back to \`${ORIG_SHORT}\`"
+      log "[${NAME}] AMP resolved commit conflict, but uncommitted WIP conflicted with ${MAIN_BRANCH}; rolled back losslessly."
+      add_row "${NAME}" "${BRANCH}" "${MODE}" "preserved (rolled back)" "WIP_CONFLICT_ROLLED_BACK" "${BUILD_RESULT}" "amp resolved commit conflict (saved at \`refs/wt-sync-merged/${NAME}/${RUN_STAMP}\`), but WIP conflicted; rolled back to \`${ORIG_SHORT}\`"
     else
-      log "[${NAME}] ERROR: agy resolved conflict, but stash restore failed! Preserved at ${STASH_REF}"
+      log "[${NAME}] ERROR: amp resolved conflict, but stash restore failed! Preserved at ${STASH_REF}"
       add_row "${NAME}" "${BRANCH}" "${MODE}" "STASH_SAVED" "RESTORE_ERROR" "${BUILD_RESULT}" "stash preserved at \`${STASH_REF}\`"
     fi
   else
-    # Save agy's commit if it made one before failing build/verification
+    # Save amp's commit if it made one before failing build/verification
     CUR_SHA="$(git -C "${WT_DIR}" rev-parse HEAD)"
     FAILED_REF_NOTE=""
     if [[ "${CUR_SHA}" != "${ORIG_SHA}" ]]; then
       git -C "${WT_DIR}" update-ref "refs/wt-sync-failed/${NAME}/${RUN_STAMP}" "${CUR_SHA}" || true
       FAILED_REF_NOTE=", failed attempt saved at \`refs/wt-sync-failed/${NAME}/${RUN_STAMP}\`"
     fi
-    log "[${NAME}] AGY RESOLUTION FAILED (${VERIFY_REASON}); aborting and restoring ${ORIG_SHORT}."
+    log "[${NAME}] AMP RESOLUTION FAILED (${VERIFY_REASON}); aborting and restoring ${ORIG_SHORT}."
     abort_and_restore_orig "${WT_DIR}" "${GIT_DIR}" "${ORIG_SHA}" || true
     add_row "${NAME}" "${BRANCH}" "${MODE}" "restored" "CONFLICT_FAILED" "${BUILD_RESULT}" "${VERIFY_REASON}${FAILED_REF_NOTE}"
   fi
@@ -741,12 +783,12 @@ for WT_DIR in "${WT_ROOT}/"*; do
   add_note "$(cat <<EOF
 ### \`${NAME}\` (\`${BRANCH}\`) — Conflict Resolution Details
 - **Conflicted files**: $(printf '%s' "${CONFLICT_FILES}" | tr '\n' ' ')
-- **Model**: \`${AGY_MODEL}\` | **Conversation ID**: \`${AGY_CONV_ID:-unknown}\`
+- **Model**: \`${AMP_MODEL}\` | **Thread ID**: \`${AMP_THREAD_ID:-unknown}\`
 - **Verification**: $([[ "${VERIFY_OK}" -eq 1 ]] && echo "PASSED" || echo "FAILED (${VERIFY_REASON})")
 - **Rollback**: \`git -C ${WT_DIR} reset --hard ${BACKUP_REF}\`
-- **Logs**: \`${AGY_JSON}\`, \`${AGY_LOG}\`
+- **Logs**: \`${AMP_JSON}\`, \`${AMP_LOG}\`
 
-${AGY_SUMMARY:-_(no summary captured)_}
+${AMP_SUMMARY:-_(no summary captured)_}
 EOF
 )"
 done
@@ -777,7 +819,7 @@ fi
   echo "- **Run ID**: \`${RUN_STAMP}\` (duration: ${DURATION}s, dry-run: \`${DRY_RUN}\`)"
   echo "- **Main branch**: \`${MAIN_BRANCH}\` — ${MAIN_SYNC_STATUS}"
   echo "- **Main hot-cache build**: ${MAIN_BUILD_STATUS}"
-  echo "- **Conflict resolver**: \`agy --model ${AGY_MODEL}\` (invoked only on conflicts)"
+  echo "- **Conflict resolver**: \`amp --model ${AMP_MODEL}\` (invoked only on conflicts)"
   echo "- **Logs directory**: \`${RUN_LOG_DIR}\`"
   echo ""
   echo "## Worktree Summary"

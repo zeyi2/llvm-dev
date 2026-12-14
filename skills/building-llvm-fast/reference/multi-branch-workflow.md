@@ -55,9 +55,9 @@ Example:
    - Skips worktrees already containing `main`, configured as `skip`, detached HEAD, or with an active git merge/rebase/cherry-pick.
    - If a worktree has staged, unstaged, or untracked files, stashes them (`git stash push --include-untracked`) into a private ref `refs/wt-sync-stash/<name>` (keeping `git stash list` clean), runs `git merge --no-edit main`, optionally runs an incremental `wt build <name>` on the clean merged tree, and restores with `git stash apply --index` so staged/unstaged/untracked states match pre-sync.
    - If restoring WIP conflicts with `main`, rolls back losslessly to the pre-sync commit and restores WIP identically (saving the merged commit at `refs/wt-sync-merged/<name>/<timestamp>`).
-3. **Conflict resolution (`agy` only on conflicts)**:
-   - Never launches `agy` on clean merges or up-to-date worktrees.
-   - When `git merge` hits conflicts, launches `agy -p ... --model gemini-4-neon-high --dangerously-skip-permissions`, verifies the merge completed cleanly with no conflict markers and compiles (if a Ninja build dir exists), and rolls back to `refs/wt-sync-backup/<name>/<timestamp>` on failure/timeout.
+3. **Conflict resolution (`amp` only on conflicts)**:
+   - Never launches `amp` on clean merges or up-to-date worktrees.
+   - When `git merge` hits conflicts, launches `amp -x ... --model openai/gpt-6.3-astra --dangerously-allow-all`, verifies the merge completed cleanly with no conflict markers and compiles (if a Ninja build dir exists), and rolls back to `refs/wt-sync-backup/<name>/<timestamp>` on failure/timeout.
 4. **Configuration & Operations**:
    - Edit `/home/mitchell/Projects/llvm-dev/wt-sync.conf` only for exceptions (`WT_MODE["<name>"]="skip|merge|rebase"`, `WT_TARGETS["<name>"]="..."`).
    - Check latest morning report: `/home/mitchell/Projects/llvm-dev/logs/latest.md`

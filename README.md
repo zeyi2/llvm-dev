@@ -229,7 +229,7 @@ wt sync
 `~/.config/systemd/user/llvm-wt-sync.timer` runs `wt sync` every morning at `02:00`:
 - Fetches `upstream/main`, fast-forwards `/home/mitchell/Projects/llvm-project`, and builds `tools` to warm `sccache`.
 - Merges `main` into each managed worktree (preserving staged, unstaged, and untracked files identically; rolling back losslessly if uncommitted WIP conflicts with `main`).
-- Never runs `agy` on clean merges; only on merge conflicts invokes `agy --model gemini-4-neon-high` to resolve and verify.
+- Never runs `amp` on clean merges; only on merge conflicts invokes `amp --model openai/gpt-6.3-astra` to resolve and verify.
 - Configure exceptions (such as stacked PRs to skip) in `/home/mitchell/Projects/llvm-dev/wt-sync.conf`.
 - Read the morning summary at `/home/mitchell/Projects/llvm-dev/logs/latest.md` or inspect logs via `journalctl --user -u llvm-wt-sync.service`.
 

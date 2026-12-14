@@ -53,7 +53,7 @@ Commands:
 
   sync [options...]
       Fetch upstream/main, warm sccache, sync all managed worktrees per wt-sync.conf
-      (preserving staged/unstaged/untracked files), and invoke agy only on conflicts.
+      (preserving staged/unstaged/untracked files), and invoke amp only on conflicts.
       Run 'wt sync --help' for options.
 EOF
 }
