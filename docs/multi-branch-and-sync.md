@@ -53,7 +53,7 @@ wt sync
 
 ## Automated Nightly Sync (02:00 via `systemd --user`)
 
-`systemd/llvm-wt-sync.timer` -> `systemd/llvm-wt-sync.service` (symlinked into `~/.config/systemd/user/`) runs `wt sync` daily at `02:00`:
+`bin/systemd/llvm-wt-sync.timer` -> `bin/systemd/llvm-wt-sync.service` (symlinked into `~/.config/systemd/user/`) runs `wt sync` daily at `02:00`:
 
 - Fetches `upstream/main`, fast-forwards `/home/mitchell/Projects/llvm-project`, builds `tools` to warm `sccache`, and advances `refs/llvm-dev/warm-base`.
 - Merges `main` into each managed worktree while preserving staged, unstaged, and untracked files identically (private stash ref `refs/wt-sync-stash/<name>`). Rolls back losslessly if uncommitted WIP conflicts with `main`.

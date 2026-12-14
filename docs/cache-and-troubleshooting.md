@@ -47,7 +47,7 @@ sccache --stop-server && sccache --start-server
 ### Harness Integrations
 | Agent | Repo Path | Local Symlink |
 | --- | --- | --- |
-| Antigravity (`agy`) | `integrations/antigravity/plugins/llvm-dev-guard/` | `~/.gemini/config/plugins/llvm-dev-guard/` |
-| Factory Droid (`droid`) | `integrations/factory/hooks.json` | `~/.factory/hooks.json` |
-| Amp (`amp`) | `integrations/amp/plugins/llvm-dev-guard.ts` | `~/.config/amp/plugins/llvm-dev-guard.ts` *(machine-local: only active on host `nekoarch`)* |
-| Workspace Rules | `integrations/workspace/AGENTS.md` | `/home/mitchell/Projects/AGENTS.md` |
+| Antigravity (`agy`) | `bin/integrations/antigravity/plugins/llvm-dev-guard/` | `~/.gemini/config/plugins/llvm-dev-guard/` |
+| Factory Droid (`droid`) | `bin/integrations/factory/hooks.json` | `~/.factory/hooks.json` |
+| Amp (`amp`) | `bin/integrations/amp/plugins/llvm-dev-guard.ts` | `~/.config/amp/plugins/llvm-dev-guard.ts` *(machine-local: only active on host `nekoarch`)* |
+| Workspace Rules | `bin/integrations/workspace/AGENTS.md` | `/home/mitchell/Projects/AGENTS.md` |

@@ -1,6 +1,7 @@
 # Runtime & ephemeral directories
 /builds/
 /worktrees/
+/reviews/
 /cache/
 /logs/
 /.amp/

@@ -1,0 +1,9 @@
+[Unit]
+Description=Select and test clang-tidy PRs at 04:00 Shanghai time
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Asia/Shanghai
+Persistent=false
+
+[Install]
+WantedBy=timers.target

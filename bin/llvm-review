@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+# Do not inherit another checkout's index or object directory from a Git hook.
+unset $(git rev-parse --local-env-vars)
+exec python3 -m review "$@"

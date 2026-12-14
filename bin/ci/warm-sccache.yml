@@ -1,4 +1,4 @@
-# /home/mitchell/Projects/llvm-dev/ci/warm-sccache.yml
+# /home/mitchell/Projects/llvm-dev/bin/ci/warm-sccache.yml
 # Optional GitHub Actions workflow for fork zeyi2/llvm-project to warm a shared
 # Cloudflare R2 (or S3-compatible) sccache bucket OR upload a ccache tarball.
 # NOTE: Read /home/mitchell/Projects/llvm-dev/README.md ("CI Hot-Cache Verdict") before enabling!

@@ -1,0 +1,18 @@
+[Unit]
+Description=Build and review up to five clang-tidy PRs with CTIT and local Astra
+After=network-online.target llvm-wt-sync.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/llvm-dev
+ExecStart=%h/Projects/llvm-dev/bin/llvm-review daily
+Environment=GH_PROMPT_DISABLED=1
+Environment=GH_NO_UPDATE_NOTIFIER=1
+Environment=PYTHONUNBUFFERED=1
+Nice=10
+CPUQuota=1000%
+MemoryMax=16G
+TasksMax=1024
+LimitCORE=0
+TimeoutStartSec=5h
+UMask=0077
