@@ -386,10 +386,12 @@ EOF
   local rc=0
   (
     cd "${wt_dir}" && \
+    LLVM_WT_SYNC_WORKTREE="${wt_dir}" \
     timeout -k 30s "${AMP_TIMEOUT}" \
       amp -x "${prompt}" \
         --model "${AMP_MODEL}" \
         --dangerously-allow-all \
+        --plugin-ready-timeout 10 \
         --stream-json \
         --no-ide \
         --no-notifications \

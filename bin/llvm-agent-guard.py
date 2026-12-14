@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Shared PreToolUse guard for Antigravity (agy) and Factory Droid (droid).
+"""Shared PreToolUse / tool.call guard for Antigravity (agy), Factory Droid (droid), and Amp (amp).
 
-Enforces two invariants:
+Enforces invariants:
 1. /home/mitchell/Projects/llvm-project stays a clean, read-only main checkout
    (no file edits, no mutating git ops, no bare cmake/ninja, no raw git worktree add).
 2. New worktrees must be created via /home/mitchell/Projects/llvm-dev/bin/wt new <name>
    based on refs/llvm-dev/warm-base (never upstream/main or an unwarmed ref).
+3. When LLVM_WT_SYNC_WORKTREE is set (during automated wt-sync conflict resolution),
+   also blocks git push/remote, modifying refs/wt-sync-{stash,backup}/*, and editing
+   other worktrees outside LLVM_WT_SYNC_WORKTREE.
 """
 
 import json
@@ -24,6 +27,12 @@ LLVM_DEV_ROOT = Path(
     os.environ.get("LLVM_DEV_ROOT", "/home/mitchell/Projects/llvm-dev")
 ).resolve()
 BUILDS_ROOT = (LLVM_DEV_ROOT / "builds").resolve()
+WORKTREES_ROOT = (LLVM_DEV_ROOT / "worktrees").resolve()
+WT_SYNC_WORKTREE: Optional[Path] = (
+    Path(os.environ["LLVM_WT_SYNC_WORKTREE"]).resolve()
+    if os.environ.get("LLVM_WT_SYNC_WORKTREE")
+    else None
+)
 WARM_BASE_REF = os.environ.get("LLVM_WARM_BASE_REF", "refs/llvm-dev/warm-base")
 WT_BIN = str(LLVM_DEV_ROOT / "bin" / "wt")
 LLVM_BUILD_BIN = str(LLVM_DEV_ROOT / "bin" / "llvm-build")
@@ -46,6 +55,9 @@ WRITE_TOOL_NAMES = {
     "write",
     "notebookedit",
     "delete",
+    # Amp
+    "create_file",
+    "mac_write_file",
 }
 
 SHELL_TOOL_NAMES = {
@@ -54,6 +66,8 @@ SHELL_TOOL_NAMES = {
     "bash",
     "shell",
     "run_shell_command",
+    "shell_command",
+    "mac_shell",
 }
 
 PATH_ARG_KEYS = (
@@ -192,12 +206,35 @@ def extract_patch_paths(patch_text: str) -> List[str]:
     return paths
 
 
+def is_other_worktree(path: Optional[Path]) -> bool:
+    if WT_SYNC_WORKTREE is None or path is None:
+        return False
+    return is_in_dir(path, WORKTREES_ROOT) and not is_in_dir(path, WT_SYNC_WORKTREE)
+
+
+def check_forbidden_mutation_path(path: Optional[Path], detail: str) -> Optional[str]:
+    if is_in_dir(path, MAIN_REPO):
+        return msg_no_edit_main_repo(detail)
+    if is_other_worktree(path):
+        return (
+            f"BLOCKED by llvm-dev-guard (wt-sync): {detail}\n"
+            f"During wt-sync conflict resolution, you may ONLY modify {WT_SYNC_WORKTREE}."
+        )
+    return None
+
+
 def check_write_tool(tool_name: str, args: Dict[str, Any], base_dir: Path) -> Optional[str]:
     candidates: List[str] = []
     for k in PATH_ARG_KEYS:
         v = args.get(k)
         if isinstance(v, str):
             candidates.append(v)
+
+    modified_files = args.get("modified_files")
+    if isinstance(modified_files, list):
+        for item in modified_files:
+            if isinstance(item, str):
+                candidates.append(item)
 
     for patch_key in ("patch", "input", "diff", "patchText"):
         v = args.get(patch_key)
@@ -206,10 +243,12 @@ def check_write_tool(tool_name: str, args: Dict[str, Any], base_dir: Path) -> Op
 
     for raw in candidates:
         resolved = resolve_path(raw, base_dir)
-        if is_in_dir(resolved, MAIN_REPO):
-            return msg_no_edit_main_repo(
-                f"Direct file modification via '{tool_name}' targeting '{resolved}' is forbidden."
-            )
+        reason = check_forbidden_mutation_path(
+            resolved,
+            f"Direct file modification via '{tool_name}' targeting '{resolved}' is forbidden.",
+        )
+        if reason:
+            return reason
     return None
 
 
@@ -302,10 +341,11 @@ def check_redirections(segment: str, cur_dir: Path) -> Optional[str]:
         if target.startswith("&"):
             continue
         resolved = resolve_path(target, cur_dir)
-        if is_in_dir(resolved, MAIN_REPO):
-            return msg_no_edit_main_repo(
-                f"Shell redirection into '{resolved}' is forbidden."
-            )
+        reason = check_forbidden_mutation_path(
+            resolved, f"Shell redirection into '{resolved}' is forbidden."
+        )
+        if reason:
+            return reason
     return None
 
 
@@ -412,6 +452,25 @@ def check_git_command(tokens: List[str], cur_dir: Path) -> Optional[str]:
             f"Mutating git command 'git {subcmd}' targeting {MAIN_REPO} is forbidden."
         )
 
+    # Extra confinement during automated wt-sync conflict resolution
+    if WT_SYNC_WORKTREE is not None:
+        if subcmd in ("push", "remote", "send-email"):
+            return (
+                f"BLOCKED by llvm-dev-guard (wt-sync): 'git {subcmd}' is forbidden during automated conflict resolution."
+            )
+        if any("refs/wt-sync-stash" in a or "refs/wt-sync-backup" in a for a in subargs):
+            return (
+                "BLOCKED by llvm-dev-guard (wt-sync): Modifying or accessing refs/wt-sync-stash/* or "
+                "refs/wt-sync-backup/* via git is forbidden."
+            )
+        targets_other_wt = is_other_worktree(effective_dir) or any(
+            is_other_worktree(d) for d in target_dirs
+        )
+        if targets_other_wt and subcmd in MUTATING_GIT_SUBCOMMANDS:
+            return (
+                f"BLOCKED by llvm-dev-guard (wt-sync): Mutating 'git {subcmd}' outside {WT_SYNC_WORKTREE} is forbidden."
+            )
+
     return None
 
 
@@ -470,19 +529,21 @@ def check_fs_mutation_command(prog: str, tokens: List[str], cur_dir: Path) -> Op
     if prog in ("rm", "rmdir", "touch", "mkdir", "chmod", "chown", "truncate", "tee"):
         for a in non_flag_args:
             p = resolve_path(a, cur_dir)
-            if is_in_dir(p, MAIN_REPO):
-                return msg_no_edit_main_repo(
-                    f"Filesystem mutation '{prog}' targeting '{p}' is forbidden."
-                )
+            reason = check_forbidden_mutation_path(
+                p, f"Filesystem mutation '{prog}' targeting '{p}' is forbidden."
+            )
+            if reason:
+                return reason
         return None
 
     if prog == "mv":
         for a in non_flag_args:
             p = resolve_path(a, cur_dir)
-            if is_in_dir(p, MAIN_REPO):
-                return msg_no_edit_main_repo(
-                    f"Moving files into/out of '{p}' via 'mv' is forbidden."
-                )
+            reason = check_forbidden_mutation_path(
+                p, f"Moving files into/out of '{p}' via 'mv' is forbidden."
+            )
+            if reason:
+                return reason
         return None
 
     if prog in ("cp", "ln"):
@@ -490,22 +551,25 @@ def check_fs_mutation_command(prog: str, tokens: List[str], cur_dir: Path) -> Op
         for idx, tok in enumerate(args):
             if tok in ("-t", "--target-directory") and idx + 1 < len(args):
                 p = resolve_path(args[idx + 1], cur_dir)
-                if is_in_dir(p, MAIN_REPO):
-                    return msg_no_edit_main_repo(
-                        f"Writing into '{p}' via '{prog}' is forbidden."
-                    )
+                reason = check_forbidden_mutation_path(
+                    p, f"Writing into '{p}' via '{prog}' is forbidden."
+                )
+                if reason:
+                    return reason
             elif tok.startswith("--target-directory="):
                 p = resolve_path(tok.split("=", 1)[1], cur_dir)
-                if is_in_dir(p, MAIN_REPO):
-                    return msg_no_edit_main_repo(
-                        f"Writing into '{p}' via '{prog}' is forbidden."
-                    )
+                reason = check_forbidden_mutation_path(
+                    p, f"Writing into '{p}' via '{prog}' is forbidden."
+                )
+                if reason:
+                    return reason
         if len(non_flag_args) >= 2:
             dest = resolve_path(non_flag_args[-1], cur_dir)
-            if is_in_dir(dest, MAIN_REPO):
-                return msg_no_edit_main_repo(
-                    f"Writing into '{dest}' via '{prog}' is forbidden."
-                )
+            reason = check_forbidden_mutation_path(
+                dest, f"Writing into '{dest}' via '{prog}' is forbidden."
+            )
+            if reason:
+                return reason
         return None
 
     if prog == "sed":
@@ -517,10 +581,11 @@ def check_fs_mutation_command(prog: str, tokens: List[str], cur_dir: Path) -> Op
         if has_inplace:
             for a in non_flag_args:
                 p = resolve_path(a, cur_dir)
-                if is_in_dir(p, MAIN_REPO):
-                    return msg_no_edit_main_repo(
-                        f"In-place 'sed -i' editing '{p}' is forbidden."
-                    )
+                reason = check_forbidden_mutation_path(
+                    p, f"In-place 'sed -i' editing '{p}' is forbidden."
+                )
+                if reason:
+                    return reason
         return None
 
     if prog == "perl":
@@ -528,10 +593,11 @@ def check_fs_mutation_command(prog: str, tokens: List[str], cur_dir: Path) -> Op
         if has_inplace:
             for a in non_flag_args:
                 p = resolve_path(a, cur_dir)
-                if is_in_dir(p, MAIN_REPO):
-                    return msg_no_edit_main_repo(
-                        f"In-place 'perl -i' editing '{p}' is forbidden."
-                    )
+                reason = check_forbidden_mutation_path(
+                    p, f"In-place 'perl -i' editing '{p}' is forbidden."
+                )
+                if reason:
+                    return reason
         return None
 
     if prog == "patch":
@@ -541,10 +607,18 @@ def check_fs_mutation_command(prog: str, tokens: List[str], cur_dir: Path) -> Op
                 p = resolve_path(args[idx + 1], cur_dir)
                 if p:
                     target_dir = p
-        if is_in_dir(target_dir, MAIN_REPO) or any(
-            is_in_dir(resolve_path(a, cur_dir), MAIN_REPO) for a in non_flag_args
-        ):
-            return msg_no_edit_main_repo(f"Applying 'patch' in {MAIN_REPO} is forbidden.")
+        reason = check_forbidden_mutation_path(
+            target_dir, f"Applying 'patch' in '{target_dir}' is forbidden."
+        )
+        if reason:
+            return reason
+        for a in non_flag_args:
+            p = resolve_path(a, cur_dir)
+            reason = check_forbidden_mutation_path(
+                p, f"Applying 'patch' targeting '{p}' is forbidden."
+            )
+            if reason:
+                return reason
         return None
 
     return None
@@ -679,7 +753,7 @@ def main() -> None:
     if norm_tool in SHELL_TOOL_NAMES:
         cmd_str = args.get("CommandLine") or args.get("command") or args.get("cmd") or ""
         reason = check_shell_command(str(cmd_str), base_dir)
-    elif norm_tool in WRITE_TOOL_NAMES:
+    if reason is None and (norm_tool in WRITE_TOOL_NAMES or isinstance(args.get("modified_files"), list)):
         reason = check_write_tool(tool_name, args, base_dir)
 
     if reason:
